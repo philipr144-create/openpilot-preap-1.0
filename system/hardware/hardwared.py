@@ -219,7 +219,48 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   fan_controller = FanController(int(1./DT_HW))
   last_pub_ts = 0.0
-  cached_free_space = 100.0
+
+  snap_lock = threading.Lock()
+  metrics_snap = {
+    'thermal_msg': None,
+    'free_space': 100.0,
+    'mem_pct': 0,
+    'gpu_pct': 0,
+    'cpu_pct': [],
+    'brightness': 0,
+    'last_ping': None,
+  }
+
+  def _metrics_loop():
+    m_cnt = 0
+    local_free = 100.0
+    while not end_event.is_set():
+      t0_m = time.monotonic()
+      try:
+        if m_cnt % 10 == 0:
+          local_free = get_available_percent(default=100.0)
+        t_msg = thermal_config.get_msg()
+        mem_p = int(round(psutil.virtual_memory().percent))
+        gpu_p = int(round(HARDWARE.get_gpu_usage_percent()))
+        cpu_p = [int(round(n)) for n in psutil.cpu_percent(percpu=True)]
+        bright = HARDWARE.get_screen_brightness()
+        ping = params.get("LastAthenaPingTime")
+        with snap_lock:
+          metrics_snap['thermal_msg'] = t_msg
+          metrics_snap['free_space'] = local_free
+          metrics_snap['mem_pct'] = mem_p
+          metrics_snap['gpu_pct'] = gpu_p
+          metrics_snap['cpu_pct'] = cpu_p
+          metrics_snap['brightness'] = bright
+          metrics_snap['last_ping'] = ping
+      except Exception:
+        pass
+      m_cnt += 1
+      dt_sleep = DT_HW - (time.monotonic() - t0_m)
+      if dt_sleep > 0.01:
+        end_event.wait(dt_sleep)
+
+  threading.Thread(target=_metrics_loop, name="hw_metrics", daemon=True).start()
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
@@ -254,11 +295,20 @@ def hardware_thread(end_event, hw_queue) -> None:
       continue
     last_pub_ts = now_pub
 
-    if count % 10 == 0:
-      cached_free_space = get_available_percent(default=100.0)
+    with snap_lock:
+      snap_t = metrics_snap['thermal_msg']
+      snap_free = metrics_snap['free_space']
+      snap_mem = metrics_snap['mem_pct']
+      snap_gpu = metrics_snap['gpu_pct']
+      snap_cpu = list(metrics_snap['cpu_pct'])
+      snap_bright = metrics_snap['brightness']
+      last_ping = metrics_snap['last_ping']
 
     msg = messaging.new_message('deviceState', valid=True)
-    msg.deviceState = thermal_config.get_msg()
+    if snap_t is not None:
+      msg.deviceState = snap_t.as_builder()
+    else:
+      msg.deviceState = thermal_config.get_msg()
     msg.deviceState.deviceType = HARDWARE.get_device_type()
 
     try:
@@ -266,10 +316,10 @@ def hardware_thread(end_event, hw_queue) -> None:
     except queue.Empty:
       pass
 
-    msg.deviceState.freeSpacePercent = cached_free_space
-    msg.deviceState.memoryUsagePercent = int(round(psutil.virtual_memory().percent))
-    msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
-    online_cpu_usage = [int(round(n)) for n in psutil.cpu_percent(percpu=True)]
+    msg.deviceState.freeSpacePercent = snap_free
+    msg.deviceState.memoryUsagePercent = snap_mem
+    msg.deviceState.gpuUsagePercent = snap_gpu
+    online_cpu_usage = snap_cpu
     offline_cpu_usage = [0., ] * (len(msg.deviceState.cpuTempC) - len(online_cpu_usage))
     msg.deviceState.cpuUsagePercent = online_cpu_usage + offline_cpu_usage
 
@@ -282,7 +332,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     msg.deviceState.modemTempC = last_hw_state.modem_temps
 
-    msg.deviceState.screenBrightnessPercent = HARDWARE.get_screen_brightness()
+    msg.deviceState.screenBrightnessPercent = snap_bright
 
     # this subset is only used for offroad
     temp_sources = [
@@ -410,7 +460,6 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))
 
-    last_ping = params.get("LastAthenaPingTime")
     if last_ping is not None:
       msg.deviceState.lastAthenaPingTime = last_ping
 
@@ -464,8 +513,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     last_uptime_ts = now_ts
 
     if (count % int(60. / DT_HW)) == 0:
-      params.put("UptimeOffroad", uptime_offroad)
-      params.put("UptimeOnroad", uptime_onroad)
+      params.put_nonblocking("UptimeOffroad", uptime_offroad)
+      params.put_nonblocking("UptimeOnroad", uptime_onroad)
 
     count += 1
     should_start_prev = should_start

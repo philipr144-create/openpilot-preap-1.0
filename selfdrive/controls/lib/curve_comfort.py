@@ -22,12 +22,31 @@ PROFILES = {
   # corner_lateral_accel controls signaled city-turn CornerAssist.
   # map_lateral_accel controls ordinary Map Driving Assist curve speed.
   #
-  # Ordinary road curves use explicit comfort targets, below the previous
-  # speed-growing 3–5 m/s² budgets. City-turn behavior is unchanged.
-  'more': CurveComfort('more', 1.6, 1.9, .6),
-  'standard': CurveComfort('standard', 1.76, 2.2, .45),
-  'mild': CurveComfort('mild', 1.92, 2.5, .3),
+  # Ordered presets balanced for real traffic flow while remaining bounded.
+  'more': CurveComfort('more', 1.6, 2.4, .6),
+  'standard': CurveComfort('standard', 1.76, 3.0, .45),
+  'mild': CurveComfort('mild', 1.92, 3.7, .3),
 }
+
+
+def comfort_for_personality(comfort, personality):
+  """Scale optional curve comfort by longitudinal personality (0=Aggressive, 1=Standard, 2=Relaxed)."""
+  p = int(getattr(personality, 'raw', personality)) if personality is not None else 1
+  if p == 0:
+    return CurveComfort(
+      comfort.name,
+      comfort.corner_lateral_accel * 1.15,
+      comfort.map_lateral_accel * 1.18,
+      comfort.corner_max_decel * 1.10,
+    )
+  if p == 2:
+    return CurveComfort(
+      comfort.name,
+      comfort.corner_lateral_accel * 0.90,
+      comfort.map_lateral_accel * 0.85,
+      comfort.corner_max_decel * 0.90,
+    )
+  return comfort
 
 
 def read_curve_comfort(path=PROFILE_PATH):

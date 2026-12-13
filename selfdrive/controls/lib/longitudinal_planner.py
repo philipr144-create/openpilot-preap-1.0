@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import json
 import math
-from openpilot.selfdrive.controls.lib.curve_comfort import road_curve_speed, read_curve_comfort
+from openpilot.selfdrive.controls.lib.curve_comfort import comfort_for_personality, read_curve_comfort, road_curve_speed
 import time
 import numpy as np
 from openpilot.selfdrive.controls.lib.predictive_grade_assist import PredictiveGradeAssist, FileGradeToggle
@@ -598,6 +598,8 @@ class LongitudinalPlanner:
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.prev_turn_accel_max = ACCEL_MAX
+    self._held_curve_target = None
+    self._prev_abs_steer_deg = 0.0
     self.output_a_target = 0.0
     # NAP_PREDICTIVE_GRADE_V9E: disabled by default.
     self.nap_v9e_grade = PredictiveGradeAssist(dt=self.dt)
@@ -1047,8 +1049,9 @@ class LongitudinalPlanner:
     map_diagnostic = {'reason': 'DISABLED_OR_INACTIVE'}
     curve_cap = None
     curve_recovery_limit = None  # Old log field retained; no second curve gate.
+    eff_comfort = comfort_for_personality(self.corner_assist.comfort, personality) if self._is_preap else self.corner_assist.comfort
     model_curve = self.road_curve_guard.update(
-      sm['modelV2'], v_ego, self.corner_assist.comfort,
+      sm['modelV2'], v_ego, eff_comfort,
       enabled=self._is_preap and self.nap_map_driving_assist and not reset_state
               and not sm['carState'].gasPressed and not sm['carState'].brakePressed,
       valid=sm.all_checks(service_list=['modelV2', 'carState']),
@@ -1068,7 +1071,7 @@ class LongitudinalPlanner:
           # Keep all existing freshness/match/geometry gates. Collect map
           # geometry for qualification, not an unconditional scalar speed cap.
           map_curve_speed_cap(v_ego=v_ego, include_stops=False,
-                              diagnostic=map_diagnostic, curve_sink=mapped_curves, comfort=self.corner_assist.comfort)
+                              diagnostic=map_diagnostic, curve_sink=mapped_curves, comfort=eff_comfort)
         # Stop preparation and anticipatory speed limits remain separate from
         # road-curve MPC profile.
         curve_cap = map_curve_speed_cap(v_ego=v_ego, include_curves=False,
@@ -1076,14 +1079,52 @@ class LongitudinalPlanner:
                                         anticipatory_speed_limit_enabled=self.nap_anticipatory_speed_limits)
         if self.nap_map_driving_assist:
           # Forecast distance from the existing MPC trajectory when usable;
-          # otherwise initialize from measured speed. No stored curve cap/ramp.
+          # otherwise initialize from measured speed.
           positions = self.mpc.x_sol[:,0] - self.mpc.x_sol[0,0]
           if (not np.all(np.isfinite(positions)) or np.any(np.diff(positions)<0.)
               or positions[-1] < max(10.,v_ego*2.)):
             positions = np.maximum(0.,v_ego*T_IDXS_MPC)
           road_speed_profile = curve_speed_profile(
             model_curve, mapped_curves, positions.tolist(), v_ego, driver_cruise_speed,
-            self.corner_assist.comfort, self.CP.longitudinalActuatorDelay, map_diagnostic)
+            eff_comfort, self.CP.longitudinalActuatorDelay, map_diagnostic)
+          abs_steer = abs(float(getattr(sm['carState'], 'steeringAngleDeg', 0.0)))
+          if sm['carState'].gasPressed or sm['carState'].brakePressed:
+            self._held_curve_target = None
+          elif road_speed_profile is not None:
+            raw_min = min(road_speed_profile)
+            if raw_min < driver_cruise_speed - 0.3:
+              if self._held_curve_target is None:
+                self._held_curve_target = max(raw_min, min(v_ego, driver_cruise_speed))
+              elif raw_min <= self._held_curve_target:
+                self._held_curve_target = max(raw_min, self._held_curve_target - 4.0 * self.dt)
+              else:
+                p_idx = int(getattr(personality, 'raw', personality)) if personality is not None else 1
+                release_rate = {0: 3.0, 1: 2.0, 2: 1.3}.get(p_idx, 2.0)
+                in_active_apex = abs_steer >= 12.0 and abs_steer >= self._prev_abs_steer_deg - 1.5
+                if not in_active_apex:
+                  self._held_curve_target = min(raw_min, self._held_curve_target + release_rate * self.dt)
+              near_n = min(len(road_speed_profile), 6)
+              stabilized = list(road_speed_profile)
+              for _ci in range(near_n):
+                stabilized[_ci] = min(stabilized[_ci], self._held_curve_target)
+              road_speed_profile = tuple(stabilized)
+            else:
+              if self._held_curve_target is not None:
+                p_idx = int(getattr(personality, 'raw', personality)) if personality is not None else 1
+                release_rate = {0: 3.2, 1: 2.2, 2: 1.4}.get(p_idx, 2.2)
+                in_active_apex = abs_steer >= 12.0 and abs_steer >= self._prev_abs_steer_deg - 1.5
+                if not in_active_apex:
+                  self._held_curve_target = min(driver_cruise_speed, self._held_curve_target + release_rate * self.dt)
+                if self._held_curve_target >= driver_cruise_speed - 0.25:
+                  self._held_curve_target = None
+                else:
+                  stabilized = list(road_speed_profile)
+                  for _ci in range(min(len(stabilized), 6)):
+                    stabilized[_ci] = min(stabilized[_ci], self._held_curve_target)
+                  road_speed_profile = tuple(stabilized)
+          else:
+            self._held_curve_target = None
+          self._prev_abs_steer_deg = abs_steer
           curve_binding = (road_speed_profile is not None
                            and min(road_speed_profile)<driver_cruise_speed-.3)
     if self._is_preap:
@@ -1517,6 +1558,11 @@ class LongitudinalPlanner:
                 break
           if not urgent_lead:
             handoff_priority = 'LEAD_SOFT'
+        elif (self.handoff_reason == 'SPEED_CEILING' and curve_binding
+              and output_a_target_mpc > -0.9 and not self.output_should_stop
+              and (curve_cap is None or curve_cap >= driver_cruise_speed - 0.3)
+              and v_ego <= v_cruise + 0.8):
+          handoff_priority = 'CURVE_SOFT'
         output_a_target = self.cruise_smoother.update(
           output_a_target, previous, self.dt, personality, v_ego, v_cruise,
           sm['carState'].aEgo, accel_clip[0], accel_clip[1], self.handoff_reason,

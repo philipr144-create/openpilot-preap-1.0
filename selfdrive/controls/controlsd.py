@@ -246,20 +246,24 @@ class Controls:
       self.nap_hill_feedback_armed = True
     self.nap_hill_feedback_was_active = bool(CC.longActive)
     hill_load_accel = None
-    if (cruise_capture_speed is not None and self.nap_hill_feedback_enabled
-        and self.nap_hill_feedback_armed
-        and 24. <= CS.vEgo <= 32.
+    grade_accel = None
+    if (self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
+        and CC.longActive and not CS.gasPressed and not CS.brakePressed
+        and CS.vEgo >= 8.0
         and self.calibrated_pose is not None
         and self.sm.all_checks(["livePose", "liveCalibration"])
         and self.sm["liveCalibration"].calStatus == log.LiveCalibrationData.Status.calibrated
         and not CS.leftBlinker and not CS.rightBlinker
-        and abs(self.curvature) <= .005 and abs(CS.steeringAngleDeg) <= 25.):
+        and abs(self.curvature) <= .008 and abs(CS.steeringAngleDeg) <= 25.):
       pitch = float(self.calibrated_pose.orientation.xyz[1])
-      if math.isfinite(pitch) and abs(pitch) <= .10:
-        hill_load_accel = max(0., 9.81 * math.sin(pitch))
+      if math.isfinite(pitch) and abs(pitch) <= .14:
+        grade_accel = 9.81 * math.sin(pitch)
+        if cruise_capture_speed is not None:
+          hill_load_accel = max(0., grade_accel)
     actuators.accel = float(self.LoC.update(
       CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
       cruise_capture_speed=cruise_capture_speed, hill_load_accel=hill_load_accel,
+      grade_accel=grade_accel,
       personality=self.sm['selfdriveState'].personality))
 
     # Steering PID loop and lateral MPC

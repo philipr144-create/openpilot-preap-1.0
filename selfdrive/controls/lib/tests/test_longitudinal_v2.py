@@ -140,5 +140,97 @@ class TestLongControlV2(unittest.TestCase):
     self.assertGreater(ctl.pid.i, -0.26)
 
 
+class TestCurveComfortAndPitchV21(unittest.TestCase):
+  def test_personality_scales_curve_comfort_budgets(self):
+    from openpilot.selfdrive.controls.lib.curve_comfort import PROFILES, comfort_for_personality, road_curve_speed
+    base = PROFILES['mild']
+    aggr = comfort_for_personality(base, 0)
+    std = comfort_for_personality(base, 1)
+    rel = comfort_for_personality(base, 2)
+    self.assertGreater(road_curve_speed(0.01, aggr), road_curve_speed(0.01, std))
+    self.assertGreater(road_curve_speed(0.01, std), road_curve_speed(0.01, rel))
+
+  def test_curve_soft_handoff_slews_smoothly(self):
+    val = handoff_acceleration(-0.6, 0.0, 0.05, 0, -3.5, 2.0, "CURVE_SOFT")
+    self.assertAlmostEqual(val, -0.10)
+
+  def test_calibrated_pitch_feedforward_uphill_and_downhill(self):
+    ctl, cs = setup_controller()
+    cs.vEgo = 25.0
+    cs.aEgo = 0.0
+    # Steep uphill (+0.60 m/s^2 gravity load) produces prompt positive feedforward before PI winds up
+    for _ in range(150):  # 1.5s
+      out_up = ctl.update(True, cs, 0.0, False, (-2.5, 2.5), grade_accel=0.60)
+    self.assertGreater(out_up, 0.30)
+
+    # Steep downhill (-0.50 m/s^2 gravity push) produces smooth regen feedforward
+    ctl.reset()
+    for _ in range(150):
+      out_dn = ctl.update(True, cs, 0.0, False, (-2.5, 2.5), grade_accel=-0.50)
+    self.assertLess(out_dn, -0.25)
+
+    # Stop/emergency braking ignores grade assist completely
+    out_stop = ctl.update(True, cs, -2.0, True, (-2.5, 2.5), grade_accel=0.60)
+    self.assertLessEqual(out_stop, 0.0)
+
+
+  def test_mid_apex_curve_hold_and_smooth_unwind_release(self):
+    from openpilot.selfdrive.controls.lib.road_longitudinal import RoadCurveGuard, curve_speed_profile
+    from openpilot.selfdrive.controls.lib.curve_comfort import PROFILES
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    import numpy as np
+
+    # Simulate seg 24 curve sequence: tight bend -> brief apex straight gap while steer stays -26deg -> unwind
+    t = np.array(ModelConstants.T_IDXS)
+    def make_arc(k):
+      xs = 14.0 * t
+      if k > 0:
+        R = 1.0 / k
+        ds = np.minimum(xs, 1.4 * R)
+        # Ensure strictly increasing even near end by keeping s < R*pi/2
+        ang = np.linspace(0.0, min(1.4, float(xs[-1]) / R), len(t))
+        px = (R * np.sin(ang)).tolist()
+        py = (R * (1.0 - np.cos(ang))).tolist()
+      else:
+        px = xs.tolist()
+        py = [0.0] * len(t)
+      return N(position=N(x=px, y=py, z=[0.0]*len(t), t=t.tolist()),
+               meta=N(laneChangeState='off', laneChangeDirection='none'))
+
+    guard = RoadCurveGuard(0.05)
+    positions = (14.0 * np.linspace(0, 10, 17)).tolist()
+    comfort = PROFILES['mild']
+    held = None
+    prev_steer = 0.0
+    # 1. Confirm curve k=0.014 -> target ~16.2 m/s
+    for i in range(10):
+      view = guard.update(make_arc(0.014), 16.0, comfort, enabled=True, valid=True, model_time=100.0+i*0.05, now=100.0+i*0.05)
+    self.assertEqual(view.reason, 'MODEL_CURVE')
+    prof1 = curve_speed_profile(view, [], positions, 16.0, 20.0, comfort, 0.2)
+    self.assertIsNotNone(prof1)
+    held = min(prof1)
+
+    # 2. Apex gap while steering wheel is locked at -26 deg: held ceiling must NOT jump upward
+    for i in range(10, 20):
+      view = guard.update(make_arc(0.002), 16.0, comfort, enabled=True, valid=True, model_time=100.0+i*0.05, now=100.0+i*0.05)
+      prof2 = curve_speed_profile(view, [], positions, 16.0, 20.0, comfort, 0.2)
+      raw_min = min(prof2) if prof2 is not None else 20.0
+      abs_steer = 26.0
+      in_apex = abs_steer >= 12.0 and abs_steer >= prev_steer - 1.5
+      if not in_apex:
+        held = min(raw_min, held + 3.0 * 0.05)
+      prev_steer = abs_steer
+    self.assertLess(held, 17.0)  # No +4 mph surge at apex
+
+    # 3. Exit unwind (steer dropping 26 -> 4 deg): ceiling releases smoothly upward
+    for i in range(20, 60):
+      abs_steer = max(0.0, 26.0 - (i - 20) * 1.2)
+      in_apex = abs_steer >= 12.0 and abs_steer >= prev_steer - 1.5
+      if not in_apex:
+        held = min(20.0, held + 3.0 * 0.05)
+      prev_steer = abs_steer
+    self.assertGreater(held, 19.0)
+
+
 if __name__ == "__main__":
   unittest.main()

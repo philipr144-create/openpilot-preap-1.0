@@ -160,6 +160,8 @@ class LongControl:
     self.releasing_stop = False
     self.underresponse_seconds = 0.
     self.opposing_error_seconds = 0.
+    self.grade_ff = 0.0
+    self.grade_bias_mps2 = 0.0
 
   def reset(self):
     self.pid.reset()
@@ -170,8 +172,10 @@ class LongControl:
     self.releasing_stop = False
     self.underresponse_seconds = 0.
     self.opposing_error_seconds = 0.
+    self.grade_ff = 0.0
+    self.grade_bias_mps2 = 0.0
 
-  def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None):
+  def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None, grade_accel=None):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -199,7 +203,7 @@ class LongControl:
         and not CS.brakePressed and not getattr(CS, 'gasPressed', False)
         and hill_load_accel is not None and np.isfinite(hill_load_accel)
         and np.isfinite(CS.vEgo) and np.isfinite(cruise_capture_speed)
-        and np.isfinite(a_target) and a_target >= 0. and 24. <= CS.vEgo <= 32.
+        and np.isfinite(a_target) and a_target >= 0. and 8. <= CS.vEgo <= 35.
         and CS.vEgo <= cruise_capture_speed + .1):
       positive_trim_limit = float(np.clip(hill_load_accel + .10,
                                          MAX_POSITIVE_TRACKING_TRIM, MAX_HILL_TRACKING_TRIM))
@@ -230,6 +234,7 @@ class LongControl:
       self.releasing_stop = False
       self.underresponse_seconds = 0.
       self.opposing_error_seconds = 0.
+      self.grade_ff = 0.0
 
     elif self.long_control_state == LongCtrlState.starting:
       output_accel = self.CP.startAccel
@@ -339,6 +344,18 @@ class LongControl:
           if shaped < output_accel and self.pid.i > feedback_i_before:
             self.pid.i = feedback_i_before  # no positive windup behind this cap
           output_accel = shaped
+        if (is_preap and grade_accel is not None and math.isfinite(grade_accel)
+            and not should_stop and a_target > -1.0 and CS.vEgo >= 8.0):
+          if abs(CS.aEgo) < 0.08 and abs(error) < 0.08 and CS.vEgo >= 10.0:
+            self.grade_bias_mps2 += DT_CTRL / (45.0 + DT_CTRL) * (float(grade_accel) - self.grade_bias_mps2)
+            self.grade_bias_mps2 = float(np.clip(self.grade_bias_mps2, -0.25, 0.25))
+          raw_grade = float(grade_accel) - self.grade_bias_mps2
+          grade_ff_target = float(np.clip(0.65 * raw_grade, -0.35, 0.55))
+        else:
+          grade_ff_target = 0.0
+        self.grade_ff += float(np.clip(grade_ff_target - self.grade_ff, -0.45 * DT_CTRL, 0.45 * DT_CTRL))
+        if is_preap and not should_stop and a_target > -1.0:
+          output_accel = float(np.clip(output_accel + self.grade_ff, accel_limits[0], accel_limits[1]))
         self.pid.control = output_accel
 
     self.previous_feedforward = a_target if self.long_control_state == LongCtrlState.pid else 0.

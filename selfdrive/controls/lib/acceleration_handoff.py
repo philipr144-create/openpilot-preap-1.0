@@ -47,6 +47,8 @@ def handoff_acceleration(request, previous, dt, personality, lower, upper, prior
       value = max(target, previous - decel * dt)
     elif priority == 'LEAD_SOFT':
       value = max(target, previous - 3.0 * dt)
+    elif priority == 'CURVE_SOFT':
+      value = max(target, previous - 2.0 * dt)
     else:
       value = target
   elif previous < 0.:
@@ -205,6 +207,8 @@ class UnifiedCruiseSmoother:
       self.filtered_accel += dt / (.25 + dt) * (accel - self.filtered_accel)
     p = personality_index(personality)
     rise = positive_accel_rise(speed, personality)
+    if p == 0 and speed < cruise - 1.5 and priority == 'ORDINARY':
+      rise = max(rise, 0.90)
     decel = .50 if p == 1 else DECEL_JERK.get(p, .6)
     if capture and priority == 'ORDINARY':
       # Anticipate the speed gained during delay and the remaining ordinary

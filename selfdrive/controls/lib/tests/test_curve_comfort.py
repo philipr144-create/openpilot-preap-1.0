@@ -28,8 +28,8 @@ class CurveComfortTests(unittest.TestCase):
       self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),['comfort'])
 
   def test_road_curve_budgets_are_bounded_and_ordered(self):
-    self.assertEqual(PROFILES['more'].map_lateral_accel,1.9)
-    self.assertLessEqual(PROFILES['mild'].map_lateral_accel,2.5)
+    self.assertEqual(PROFILES['more'].map_lateral_accel,2.4)
+    self.assertLessEqual(PROFILES['mild'].map_lateral_accel,3.8)
     for name,corner,decel in [('more',1.6,.6),('standard',1.76,.45),('mild',1.92,.3)]:
       self.assertEqual(PROFILES[name].corner_lateral_accel,corner)
       self.assertEqual(PROFILES[name].corner_max_decel,decel)
@@ -82,7 +82,7 @@ class CurveComfortTests(unittest.TestCase):
         events=curve_events(samples,comfort=PROFILES[name])
         self.assertEqual(len(events),1)
         # Independent circle geometry at the configured road lateral budgets.
-        expected = {'more': 13.7840487521, 'standard': 14.8323969742, 'mild': 15.8113883008}
+        expected = {'more': math.sqrt(2.4 * 100.), 'standard': math.sqrt(3.0 * 100.), 'mild': math.sqrt(3.7 * 100.)}
         self.assertAlmostEqual(events[0]['target_speed_mps'],expected[name],places=2)
         self.assertEqual(events[0]['comfort_profile'],name)
         controls=build_control_curves(events)
