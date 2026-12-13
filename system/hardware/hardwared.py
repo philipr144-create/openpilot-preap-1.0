@@ -306,7 +306,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     msg = messaging.new_message('deviceState', valid=True)
     if snap_t is not None:
-      msg.deviceState = snap_t.as_builder()
+      msg.deviceState = snap_t.as_builder() if hasattr(snap_t, 'as_builder') else snap_t
     else:
       msg.deviceState = thermal_config.get_msg()
     msg.deviceState.deviceType = HARDWARE.get_device_type()
