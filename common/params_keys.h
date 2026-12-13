@@ -145,6 +145,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NAPAdaptiveAccel", {PERSISTENT, BOOL, "1"}},
     {"NAPPitchAssistMode", {PERSISTENT, INT, "0"}},
     {"NAPCityTurns", {PERSISTENT, BOOL, "1"}},
+    {"NAPCityTurnCoordination", {PERSISTENT, BOOL, "0"}},
+    {"NAPDynamicTurnTracking", {PERSISTENT, BOOL, "0"}},
     {"NAPWideLowSpeedTurns", {PERSISTENT, BOOL, "1"}},
     {"NAPLaneCentering", {PERSISTENT, BOOL, "1"}},
     {"NAPLaneClearanceGuard", {PERSISTENT, BOOL, "0"}},

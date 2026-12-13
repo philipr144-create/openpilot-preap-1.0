@@ -184,6 +184,42 @@ class TestNAPUnifiedNavigate(unittest.TestCase):
     self.assertFalse(c.active)
     self.assertTrue(c.blocked)
     self.assertIsNone(c.started)
+
+  def test_lead_closing_rate_anticipatory_cap(self):
+    from opendbc.car.tesla.preap.lead_closing_assist import LeadClosingAssist
+    lca = LeadClosingAssist()
+    lead1 = N(status=True, dRel=41.4, vRel=-3.2)
+    # 58 mph (25.9 m/s) closing on lead at 41.4m with -3.2 m/s delta
+    cap = lca.update(25.9, lead1, None, 100.0, enabled=True)
+    self.assertIsNotNone(cap)
+    self.assertLess(cap, -0.2)
+    self.assertGreater(cap, -1.0)
+
+    # Fast closing (delta -10 m/s at 45m)
+    l_fast = N(status=True, dRel=45.0, vRel=-10.0)
+    cap_fast = lca.update(25.9, l_fast, None, 100.1, enabled=True)
+    self.assertIsNotNone(cap_fast)
+    self.assertLess(cap_fast, -1.0)
+
+    # Matched speed -> None
+    l_matched = N(status=True, dRel=40.0, vRel=-0.5)
+    self.assertIsNone(lca.update(25.9, l_matched, None, 101.0, enabled=True))
+
+  def test_fast_throttle_lift_on_closing_lead(self):
+    from opendbc.car.tesla.preap.virtual_das import VirtualDAS
+    vdas = VirtualDAS(dt=0.02)
+    neutral_di = 12.31
+    # Above neutral (prev_di = 20.0 > 12.31), fast lift drops at 6.0 DI/step
+    di_fast = vdas._rate_limit(0.0, 20.0, fast_lift=True, neutral_di=neutral_di)
+    self.assertEqual(di_fast, 14.0)
+
+    # Toggle off (fast_lift=False), standard rate limit 2.5 DI/step applies
+    di_std = vdas._rate_limit(0.0, 20.0, fast_lift=False, neutral_di=neutral_di)
+    self.assertEqual(di_std, 17.5)
+
+    # Below neutral (prev_di = 10.0 <= 12.31, inside regen territory), standard 2.5 DI/step applies even if fast_lift=True
+    di_regen = vdas._rate_limit(-5.0, 10.0, fast_lift=True, neutral_di=neutral_di)
+    self.assertEqual(di_regen, 7.5)
     self.assertTrue(tp.diagnostic['supporting'])
 
     # Verify ISO friction circle comfort limit remaining
@@ -787,6 +823,42 @@ class TestNAPUnifiedNavigate(unittest.TestCase):
     self.assertFalse(c.active)
     self.assertTrue(c.blocked)
     self.assertIsNone(c.started)
+
+  def test_lead_closing_rate_anticipatory_cap(self):
+    from opendbc.car.tesla.preap.lead_closing_assist import LeadClosingAssist
+    lca = LeadClosingAssist()
+    lead1 = N(status=True, dRel=41.4, vRel=-3.2)
+    # 58 mph (25.9 m/s) closing on lead at 41.4m with -3.2 m/s delta
+    cap = lca.update(25.9, lead1, None, 100.0, enabled=True)
+    self.assertIsNotNone(cap)
+    self.assertLess(cap, -0.2)
+    self.assertGreater(cap, -1.0)
+
+    # Fast closing (delta -10 m/s at 45m)
+    l_fast = N(status=True, dRel=45.0, vRel=-10.0)
+    cap_fast = lca.update(25.9, l_fast, None, 100.1, enabled=True)
+    self.assertIsNotNone(cap_fast)
+    self.assertLess(cap_fast, -1.0)
+
+    # Matched speed -> None
+    l_matched = N(status=True, dRel=40.0, vRel=-0.5)
+    self.assertIsNone(lca.update(25.9, l_matched, None, 101.0, enabled=True))
+
+  def test_fast_throttle_lift_on_closing_lead(self):
+    from opendbc.car.tesla.preap.virtual_das import VirtualDAS
+    vdas = VirtualDAS(dt=0.02)
+    neutral_di = 12.31
+    # Above neutral (prev_di = 20.0 > 12.31), fast lift drops at 6.0 DI/step
+    di_fast = vdas._rate_limit(0.0, 20.0, fast_lift=True, neutral_di=neutral_di)
+    self.assertEqual(di_fast, 14.0)
+
+    # Toggle off (fast_lift=False), standard rate limit 2.5 DI/step applies
+    di_std = vdas._rate_limit(0.0, 20.0, fast_lift=False, neutral_di=neutral_di)
+    self.assertEqual(di_std, 17.5)
+
+    # Below neutral (prev_di = 10.0 <= 12.31, inside regen territory), standard 2.5 DI/step applies even if fast_lift=True
+    di_regen = vdas._rate_limit(-5.0, 10.0, fast_lift=True, neutral_di=neutral_di)
+    self.assertEqual(di_regen, 7.5)
 
 
 if __name__ == '__main__':

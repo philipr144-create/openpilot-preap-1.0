@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# NAP parked phone assistant startup
+if [ -x /data/server/start_voice_assistant.sh ]; then
+  /data/server/start_voice_assistant.sh || echo NAP voice assistant startup deferred
+fi
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 
@@ -89,6 +93,12 @@ function launch {
 
   # write tmux scrollback to a file
   tmux capture-pane -pq -S-1000 > /tmp/launch_log
+
+# launch native webrtc live streamer
+pkill -f "webrtcd.*--port 5001" 2>/dev/null || true
+nohup env PYTHONPATH=/data/openpilot:/data/openpilot/teleoprtc_repo /usr/local/venv/bin/python3 -m openpilot.system.webrtc.webrtcd --host 0.0.0.0 --port 5001 > /tmp/webrtcd.log 2>&1 &
+
+  export STREAM_BITRATE=4000000
 
   # start manager
   cd system/manager

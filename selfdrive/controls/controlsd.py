@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import json
 import time
 from numbers import Number
 
@@ -13,10 +14,12 @@ from openpilot.common.swaglog import cloudlog
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
-from openpilot.selfdrive.controls.lib.lane_centering import LaneCenteringAssist
-from openpilot.selfdrive.controls.lib.lane_clearance_guard import LaneClearanceGuard
+from openpilot.selfdrive.controls.lib.lane_position_coordinator import LanePositionCoordinator, turn_maneuver_active
 from openpilot.selfdrive.controls.lib.navigation_turn_commit import NavigationTurnCommit
 from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
+from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
+from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking, read_enabled as read_turn_tracking
+from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -122,11 +125,15 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
-    self.lane_centering = LaneCenteringAssist()
-    self.lane_clearance_guard = LaneClearanceGuard()
+    self.lane_position = LanePositionCoordinator()
+    self.lane_centering = self.lane_position.centering
+    self.lane_clearance_guard = self.lane_position.guard
     self.lane_clearance_guard_enabled = False
     # NAP_NAVIGATION_TURN_COMMIT_V1
     self.navigation_turn_commit = NavigationTurnCommit()
+    self.low_speed_turn_geometry = LowSpeedTurnGeometry(wheelbase=getattr(self.CP, "wheelbase", 2.96))
+    self.dynamic_turn_tracking = DynamicTurnTracking()
+    self.dynamic_turn_tracking_enabled = False
     self.nap_turn_rate_assist_active = False
     self.lane_centering_enabled = False
     self.lane_centering_strength = 1
@@ -214,6 +221,11 @@ class Controls:
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     if not hasattr(self, 'normal_cruise_smoothing_enabled') or self.sm.frame % 100 == 0:
       self.normal_cruise_smoothing_enabled = self.params.get_bool("NAPAdaptiveAccel")
+      try:
+        self.nap_hill_feedback_enabled = (self.params.get_bool("NAPPredictiveGrade")
+                                        and int(self.params.get("NAPPitchAssistMode", return_default=True)) == 2)
+      except (TypeError, ValueError, OSError):
+        self.nap_hill_feedback_enabled = False
     cruise_capture_speed = None
     if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
         and self.normal_cruise_smoothing_enabled
@@ -224,9 +236,27 @@ class Controls:
              or long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise)
         and self.sm.all_checks(['carState', 'longitudinalPlan', 'modelV2', 'selfdriveState'])):
       cruise_capture_speed = CS.vCruise * CV.KPH_TO_MS
+    hill_was_active = getattr(self, 'nap_hill_feedback_was_active', False)
+    if not CC.longActive or not self.nap_hill_feedback_enabled:
+      self.nap_hill_feedback_armed = False
+    elif not hill_was_active:
+      self.nap_hill_feedback_armed = True
+    self.nap_hill_feedback_was_active = bool(CC.longActive)
+    hill_load_accel = None
+    if (cruise_capture_speed is not None and self.nap_hill_feedback_enabled
+        and self.nap_hill_feedback_armed
+        and 24. <= CS.vEgo <= 32.
+        and self.calibrated_pose is not None
+        and self.sm.all_checks(["livePose", "liveCalibration"])
+        and self.sm["liveCalibration"].calStatus == log.LiveCalibrationData.Status.calibrated
+        and not CS.leftBlinker and not CS.rightBlinker
+        and abs(self.curvature) <= .005 and abs(CS.steeringAngleDeg) <= 25.):
+      pitch = float(self.calibrated_pose.orientation.xyz[1])
+      if math.isfinite(pitch) and abs(pitch) <= .10:
+        hill_load_accel = max(0., 9.81 * math.sin(pitch))
     actuators.accel = float(self.LoC.update(
       CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-      cruise_capture_speed=cruise_capture_speed,
+      cruise_capture_speed=cruise_capture_speed, hill_load_accel=hill_load_accel,
       personality=self.sm['selfdriveState'].personality))
 
     # Steering PID loop and lateral MPC
@@ -252,6 +282,7 @@ class Controls:
     # Existing subscriber only; no diagnostic readers or extra process.
     if self.sm.frame % 10 == 0:
       self.lane_clearance_guard_enabled = self.params.get_bool("NAPLaneClearanceGuard")
+      self.dynamic_turn_tracking_enabled = read_turn_tracking(self.params) and self.params.get_bool("NAPCityTurns")
 
     if self.sm.frame % 100 == 0:
       self.wide_low_speed_turns_enabled = self.params.get_bool("NAPWideLowSpeedTurns")
@@ -396,41 +427,72 @@ class Controls:
       self.low_speed_turn_entry_active = False
       self.low_speed_turn_ramp_time = 0.0
 
-    # Correct the model trajectory before the existing curvature/actuator limits.
-    # The UI continues to display the original model path, not this adjustment.
-    new_desired_curvature += self.lane_centering.update(
+    # One lane-position correction: centering preference constrained by clearance.
+    # Both lane helpers yield to signaled/authorized turns and driver handover.
+    lane_turn_plan = paired_turn_plan(decision, model_v2, time.monotonic())
+    lane_maneuver = turn_maneuver_active(
+      lane_turn_plan, city_turn_path=city_turn_path, smoothing=self.low_speed_turn_smoothing_active)
+    new_desired_curvature += self.lane_position.update(
       model_v2, CS.vEgo, new_desired_curvature,
-      enabled=(self.lane_centering_enabled and not self.lane_clearance_guard_enabled
-               and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
-      active=CC.latActive,
-      healthy=self.sm.all_checks(['modelV2', 'liveCalibration', 'carState'])
-              and self.sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated,
-      overriding=CS.steeringPressed or CS.leftBlinker or CS.rightBlinker
-                 or CC.leftBlinker or CC.rightBlinker or self.low_speed_turn_smoothing_active,
-      strength=self.lane_centering_strength,
-      offset_setting=self.lane_centering_offset,
-      dt=DT_CTRL,
-    )
-
-    # Independent, off-by-default clearance guard; never stack the older
-    # position-bias controller with this trajectory constraint.
-    new_desired_curvature += self.lane_clearance_guard.update(
-      model_v2, CS.vEgo, new_desired_curvature,
-      enabled=self.lane_clearance_guard_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP",
+      centering_enabled=(self.lane_centering_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
+      guard_enabled=(self.lane_clearance_guard_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
       active=CC.latActive,
       healthy=(self.sm.all_checks(['modelV2', 'liveCalibration', 'carState'])
                and self.sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
                and CS.canValid and not CS.steerFaultTemporary and not CS.steerFaultPermanent),
-      overriding=(CS.steeringPressed or getattr(CS, 'steeringDisengage', False)
+      overriding=(CS.steeringPressed or getattr(CS, "steeringDisengage", False)
                   or CS.leftBlinker or CS.rightBlinker or CC.leftBlinker or CC.rightBlinker),
-      maneuver=(self.low_speed_turn_smoothing_active or self.navigation_turn_commit.active
-                or manual_city_intent),
+      maneuver=lane_maneuver,
+      strength=self.lane_centering_strength,
+      offset_setting=self.lane_centering_offset,
       dt=DT_CTRL,
     )
-    if self.lane_clearance_guard_enabled and self.sm.frame % 200 == 0:
-      cloudlog.info("Lane clearance guard: reason=%s correction_accel=%.3f target_accel=%.3f margin=%s",
-                    self.lane_clearance_guard.reason, self.lane_clearance_guard.accel,
-                    self.lane_clearance_guard.target_accel, self.lane_clearance_guard.predicted_margin)
+    if (self.lane_centering_enabled or self.lane_clearance_guard_enabled) and self.sm.frame % 200 == 0:
+      cloudlog.info("NAP_LANE_POSITION reason=%s preferred_accel=%.4f combined_accel=%.4f constrained=%s margin=%s",
+                    self.lane_position.reason, self.lane_centering.accel,
+                    self.lane_position.applied_accel, self.lane_clearance_guard.preference_constrained,
+                    self.lane_clearance_guard.predicted_margin)
+
+    # Rear-axle swept-path and stop-bar L-entry shaping for low-speed turns.
+    # Protects entry rear-track/curb clearance, then releases to full turn curvature.
+    new_desired_curvature = self.low_speed_turn_geometry.update(
+      new_desired_curvature,
+      v_ego=CS.vEgo,
+      actual_curvature=self.curvature,
+      steering_angle_deg=CS.steeringAngleDeg,
+      left_blinker=CS.leftBlinker,
+      right_blinker=CS.rightBlinker,
+      lat_active=CC.latActive,
+      steering_pressed=CS.steeringPressed or getattr(CS, "steeringDisengage", False),
+      city_turn_path=city_turn_path,
+      dt=DT_CTRL,
+      enabled=self.CP.carFingerprint == "TESLA_MODEL_S_PREAP",
+    )
+
+    # Optional tracking correction, before all ordinary curvature/actuator limits.
+    tracking_now = time.monotonic()
+    tracking_plan = paired_turn_plan(decision, model_v2, tracking_now)
+    tracking_base = new_desired_curvature
+    new_desired_curvature = self.dynamic_turn_tracking.update(
+      tracking_base, self.curvature, CS.vEgo, model_v2, tracking_plan,
+      enabled=(self.dynamic_turn_tracking_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
+      active=CC.latActive,
+      healthy=(self.sm.all_checks(['modelV2', 'liveCalibration', 'carState', 'liveParameters'])
+               and self.sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
+               and lp.valid and CS.canValid and not CS.steerFaultTemporary and not CS.steerFaultPermanent),
+      overriding=(CS.steeringPressed or getattr(CS, "steeringDisengage", False)
+                  or CS.brakePressed or CS.leftBlindspot or CS.rightBlindspot),
+      now=tracking_now, dt=DT_CTRL,
+    )
+    if (self.dynamic_turn_tracking_enabled and self.sm.frame % 50 == 0
+        and all(math.isfinite(v) for v in (tracking_base, new_desired_curvature, self.curvature, CS.vEgo))):
+      cloudlog.info("NAP_DYNAMIC_TURN_TRACKING %s", json.dumps(dict(
+        version=2, frame=model_v2.frameId, reason=self.dynamic_turn_tracking.reason,
+        phase=tracking_plan.get('phase') if tracking_plan else None,
+        base=tracking_base, requested=new_desired_curvature, actual=self.curvature,
+        extra_accel=self.dynamic_turn_tracking.extra_accel,
+        lane_confidence=self.dynamic_turn_tracking.confidence,
+        speed=CS.vEgo), allow_nan=False))
 
     # ----------------------------------------------------------
     # NAP LOW-SPEED TURN RATE ASSIST
@@ -545,6 +607,23 @@ class Controls:
       elif 20.0 < mph < 40.0:
         city_curve_bonus = 0.20 * (40.0 - mph) / 20.0
 
+    preap_low_speed_hw_envelope = (
+      self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+      and CC.latActive
+      and nap_turn_speed_mph < 25.0
+    )
+    if preap_low_speed_hw_envelope and all(math.isfinite(x) for x in (CS.vEgo, lp.roll, lp.angleOffsetDeg, new_desired_curvature)):
+      # Allow full sub-25 mph Pre-AP hardware/VM capability (360 deg, ~3.59 m/s^2)
+      # while bounding desired_curvature just past hardware limits to avoid windup.
+      v_safe = max(float(CS.vEgo), 0.0)
+      k_neg = -self.VM.calc_curvature(math.radians(365.0 - lp.angleOffsetDeg), v_safe, lp.roll)
+      k_pos = -self.VM.calc_curvature(math.radians(-365.0 - lp.angleOffsetDeg), v_safe, lp.roll)
+      k_accel = 4.2 / (max(v_safe, 1.0) ** 2)
+      k_min = max(k_neg, -k_accel)
+      k_max = min(k_pos, k_accel)
+      if math.isfinite(k_min) and math.isfinite(k_max) and k_min < k_max:
+        new_desired_curvature = max(k_min, min(k_max, new_desired_curvature))
+
     self.desired_curvature, curvature_limited = clip_curvature(
       CS.vEgo,
       self.desired_curvature,
@@ -552,6 +631,7 @@ class Controls:
       lp.roll,
       max_curvature_rate_override=nap_turn_rate_override,
       max_lateral_accel_bonus=city_curve_bonus,
+      actuator_angle_envelope=preap_low_speed_hw_envelope,
     )
     lat_delay = self.sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 

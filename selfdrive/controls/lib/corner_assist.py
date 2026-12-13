@@ -9,6 +9,7 @@ from openpilot.selfdrive.controls.lib.curve_comfort import PROFILES, DEFAULT_PRO
 from openpilot.selfdrive.controls.lib.turn_speed_plan import TurnSpeedPlan, path_turn_target
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan, profile_target
 from openpilot.selfdrive.controls.lib.turn_context import navigation_request_valid, navigation_signal_matches
+from openpilot.selfdrive.controls.lib.turn_speed_envelope import TurnSpeedEnvelope
 
 SETTINGS = '/data/nap_turn_settings.json'
 
@@ -61,6 +62,10 @@ class CornerAssist:
     self.target_speed = None
     self.comfort = PROFILES[DEFAULT_PROFILE]
     self.turn_plan = TurnSpeedPlan()
+    self.speed_envelope = TurnSpeedEnvelope()
+    self.speed_envelope_active = False
+    self.speed_braking_limit = None
+    self._speed_mode = False
 
   def refresh(self, now=None):
     now = time.monotonic() if now is None else now
@@ -141,8 +146,43 @@ class CornerAssist:
     authority is granted while either pedal is touched or long is disengaged.
     """
     now = time.monotonic()
+    from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled
+    speed_mode = self.config['corner_assist'] and coordination_enabled(getattr(self, 'params', None))
+    if speed_mode != self._speed_mode:
+      self.speed_envelope.reset('MODE_CHANGED')
+      self.turn_plan.reset()
+      self._speed_mode = speed_mode
+    self.speed_envelope_active = False
+    self.speed_braking_limit = None
+    if speed_mode:
+      try:
+        cs, cc, model = sm['carState'], sm['carControl'], sm['modelV2']
+        fresh = all(sm.valid[k] and sm.alive[k] and 0 <= now-sm.logMonoTime[k]/1e9 <= .35
+                    for k in ('carState', 'carControl', 'modelV2'))
+        actual = abs(math.tan(math.radians(cs.steeringAngleDeg)/CP.steerRatio)/CP.wheelbase)
+        result = self.speed_envelope.update(cs, cc, model, decision, now,
+          enabled=True, valid=fresh, reset=reset, cruise=cruise_speed,
+          lateral_accel=self.comfort.corner_lateral_accel,
+          preferred_decel=self.comfort.corner_max_decel, actual_curvature=actual)
+        self.speed_envelope.diagnostic.update(version=1, producer_mono=now, frame_id=model.frameId,
+          requested=(isinstance(decision,dict) and decision.get('city_turns_enabled') is True
+                     and decision.get('signal_owner') == 'driver'
+                     and decision.get('manual_turn_direction') in (1,2)))
+        if result is not None:
+          target = self.turn_plan.update(result['target_mps'],cs.vEgo,actual,cruise_speed,now,
+                                         True,False,True,phase='TURN' if actual >= MIN_CURVATURE else 'APPROACH')
+          self.speed_envelope.result['target_mps'] = target
+          self.speed_envelope.diagnostic['target_mps'] = target
+          self.speed_envelope_active = True
+          self.plan_reason = self.speed_envelope.diagnostic['reason']
+          return target
+      except (AttributeError,TypeError,ValueError,KeyError,ZeroDivisionError,OverflowError):
+        self.speed_envelope.reset('TURN_SPEED_INPUT_UNAVAILABLE')
     if isinstance(decision,dict) and 'city_turn_plan' in decision and decision.get('signal_owner') in ('driver','navigation'):
-      return self.prepare_shared(sm, CP, reset, cruise_speed, decision, now)
+      shared = self.prepare_shared(sm, CP, reset, cruise_speed, decision, now)
+      plan_phase = (decision.get('city_turn_plan') or {}).get('phase')
+      if shared is not None or decision.get('manual_turn_blocked') is True or plan_phase not in (None, 'OFF', 'ACQUIRE', 'WAITING'):
+        return shared
     try:
       cs, cc, model = sm['carState'], sm['carControl'], sm['modelV2']
       fresh = all(sm.valid[k] and sm.alive[k] and 0 <= now-sm.logMonoTime[k]/1e9 <= .5
@@ -210,10 +250,9 @@ class CornerAssist:
       life=nav.get('lifecycle',{}) if nav_owned else {}
       eligible=(plan is not None and paired_decision(decision,model,now)
                 and self.config['corner_assist'] and decision.get('city_turns_enabled') is True
-                and fresh and cs.canValid and cc.latActive and cc.longActive and not reset
+                and fresh and cs.canValid and cc.latActive
                 and not cs.steeringPressed and not getattr(cs,'steeringDisengage',False)
-                and not driver_braking(cs) and not cs.gasPressed
-                and str(cs.gearShifter)=='drive' and .3<=cs.vEgo<=40*.44704
+                and str(cs.gearShifter)=='drive' and 0.<=cs.vEgo<=40*.44704
                 and CP.steerRatio>0 and CP.wheelbase>0
                 and (nav_owned and decision.get('source')=='navigation_city_turn'
                      or not nav_owned and decision.get('signal_owner')=='driver'
@@ -247,8 +286,11 @@ class CornerAssist:
         return None
       self.turn_identity=identity
       actual=abs(math.tan(math.radians(cs.steeringAngleDeg)/CP.steerRatio)/CP.wheelbase)
+      # Paused pedal cruise publishes zero plus dashboard trim, not a driver
+      # speed choice. Do not store that sentinel as the turn's geometry cap.
+      plan_cruise = cruise_speed if cc.longActive and not reset else max(cruise_speed, 40*.44704)
       target=profile_target(plan.get('profile'),self.comfort.corner_lateral_accel,
-                            self.comfort.corner_max_decel,cruise_speed)
+                            self.comfort.corner_max_decel,plan_cruise)
       if plan.get('geometry_status')=='HELD_CEILING':
         age=plan.get('geometry_age_s')
         if (type(age) not in (int,float) or not math.isfinite(age) or not 0<=age<=.15
@@ -260,8 +302,16 @@ class CornerAssist:
       if target is not None and actual>=MIN_CURVATURE:
         target=min(target,math.sqrt(self.comfort.corner_lateral_accel/actual))
       self.plan_reason=plan['phase']
-      return self.turn_plan.update(target,cs.vEgo,actual,cruise_speed,now,True,False,True,
-                                   phase=plan['phase'])
+      # Retain the fresh geometry ceiling while the driver owns speed. It has
+      # no actuator authority until longitudinal returns; brake/gas still win.
+      # Requested curvature matters too: actual steering can be below demand
+      # precisely because lateral authority is already saturated.
+      requested = abs(float(getattr(getattr(model, 'action', None), 'desiredCurvature', 0.0)))
+      if target is not None and math.isfinite(requested) and requested >= MIN_CURVATURE:
+        target = min(target, math.sqrt(self.comfort.corner_lateral_accel/requested))
+      return self.turn_plan.update(target,cs.vEgo,actual,plan_cruise,now,True,
+                                   driver_braking(cs) or cs.gasPressed,
+                                   cc.longActive and not reset, phase=plan['phase'])
     except (AttributeError,TypeError,ValueError,KeyError,OverflowError):
       self.turn_plan.reset()
       self.plan_reason='SHARED_PROFILE_UNAVAILABLE'
@@ -270,6 +320,14 @@ class CornerAssist:
   def apply(self, base, sm, CP, reset, coast, cruise_speed=None, decision=None, prepared=False):
     now=time.monotonic()
     target=(self.turn_plan.target if self.turn_plan.owner == 'PLANNER' else None) if prepared else self.prepare(sm,CP,reset,cruise_speed,decision)
+    self.speed_braking_limit = None
+    if self.speed_envelope_active and target is not None:
+      self.target_speed = target
+      request = self.speed_envelope.limit(base,sm['carState'].vEgo,now)
+      self.reason = self.speed_envelope.diagnostic['reason']
+      if self.speed_envelope.ceiling is not None:
+        self.speed_braking_limit = self.speed_envelope.ceiling
+      return request
     if target is None:
       self.cap=None
       self.target_speed=None

@@ -38,6 +38,10 @@ class LaneClearanceGuard:
     self.reason = 'off'
     self.predicted_margin = None
     self.limited = False
+    self.preferred_accel = 0.0
+    self.preference_constrained = False
+    self.preferred_fallback = False
+    self.guard_owned = False
 
   def reset(self, reason='off'):
     self.accel = self.target_accel = self.good_time = 0.0
@@ -46,14 +50,18 @@ class LaneClearanceGuard:
     self.reason = reason
     self.predicted_margin = None
     self.limited = False
+    self.preferred_accel = 0.0
+    self.preference_constrained = False
+    self.preferred_fallback = False
+    self.guard_owned = False
     return 0.0
 
   def update(self, model, speed, curvature, *, enabled, active, healthy,
-             overriding, maneuver=False, dt=0.01):
+             overriding, maneuver=False, dt=0.01, preferred_accel=0.0, preferred_valid=False, centering_active=False):
     if not enabled:
       return self.reset('off')
     if (not active or not healthy or overriding or maneuver
-        or not math.isfinite(speed) or not math.isfinite(curvature)
+        or not math.isfinite(speed) or not math.isfinite(curvature) or not math.isfinite(preferred_accel)
         or not math.isfinite(dt) or not 0 < dt <= 0.1):
       return self.reset('control/driver gate')
     if (not 8.9408 <= speed <= 36.0 or abs(curvature) > 0.004
@@ -62,33 +70,64 @@ class LaneClearanceGuard:
     if str(model.meta.laneChangeState) != 'off':
       return self.reset('lane change')
 
+    # Preferred acceleration is the bounded output of LaneCenteringAssist.
+    preferred_accel = clip(preferred_accel, -0.15, 0.15)
+    self.preferred_accel = preferred_accel
     frame = getattr(model, 'frameId', None)
     new_frame = frame is None or frame != self.frame
     if frame is not None and self.frame is not None and frame < self.frame:
-      return self.reset('out-of-order model')
+      old_frame = self.frame
+      self.reset('out-of-order model')
+      self.frame = old_frame
+      return 0.0
     self.frame_age = 0.0 if new_frame else self.frame_age + dt
     if new_frame:
       self.frame = frame
-      target = self._target(model, speed)
+      self.preferred_fallback = False
+      target = self._target(model, speed, preferred_accel)
       if target is None:
         self.good_time = 0.0
         self.target_accel = 0.0
+        # The centering controller may qualify markings in the 0.85-0.90
+        # confidence band where the stronger clearance controller does not.
+        # Its own geometry/desire/qualification gates must have passed.
+        if preferred_valid and self.reason == 'confidence/intent':
+          probs = list(model.laneLineProbs)
+          desire = list(model.meta.desireState)
+          if (len(probs) >= 3 and all(math.isfinite(v) and 0 <= v <= 1 for v in probs)
+              and 0.85 <= min(probs[1:3]) < 0.90 and desire
+              and all(math.isfinite(v) for v in desire) and desire[0] >= 0.95):
+            if self._lead_veto(model, preferred_accel):
+              self.reason = 'displaced lead'
+            else:
+              self.target_accel = preferred_accel
+              self.preferred_fallback = True
+              self.reason = 'centering; clearance confidence low'
       else:
         self.target_accel = target
     elif self.frame_age > 0.15:
       self.reason = 'stale model'
       self.target_accel = self.good_time = 0.0
+      self.preferred_fallback = False
 
     if self.reason in ('clear', 'correcting', 'limited'):
       self.good_time += dt
-    target = self.target_accel if self.good_time >= self.QUALIFY_TIME else 0.0
-    self.accel += clip(target - self.accel, -self.MAX_JERK * dt, self.MAX_JERK * dt)
+    target = self.target_accel if (self.preferred_fallback or self.good_time >= self.QUALIFY_TIME) else 0.0
+    if self.preference_constrained and self.good_time >= self.QUALIFY_TIME:
+      self.guard_owned = True
+    # Preserve the existing gentle centering slew in ordinary lane keeping.
+    # Clearance corrections retain their existing faster application/release.
+    max_jerk = 0.10 if centering_active and not self.guard_owned and self.reason != 'stale model' else self.MAX_JERK
+    self.accel += clip(target - self.accel, -max_jerk * dt, max_jerk * dt)
+    if self.guard_owned and not self.preference_constrained and abs(self.accel - target) < 1e-6:
+      self.guard_owned = False
     self.accel = clip(self.accel, -self.MAX_ACCEL, self.MAX_ACCEL)
     return self.accel / speed**2
 
-  def _target(self, model, speed):
+  def _target(self, model, speed, preferred_accel=0.0):
     self.predicted_margin = None
     self.limited = False
+    self.preference_constrained = False
     probs = list(model.laneLineProbs)
     desire = list(model.meta.desireState)
     if (len(probs) < 3 or len(model.laneLines) < 3
@@ -127,7 +166,8 @@ class LaneClearanceGuard:
     lo = max(low / factor for factor, low, high in constraints)
     hi = min(high / factor for factor, low, high in constraints)
     if lo <= hi:
-      target = clip(0.0, lo, hi)
+      # Project the lane-position preference into the observed clearance interval.
+      target = clip(preferred_accel, lo, hi)
     else:
       # No single acceleration meets all samples. Minimize squared corridor
       # violations instead of discontinuously switching between lane edges.
@@ -145,13 +185,20 @@ class LaneClearanceGuard:
     # Do not pull toward a high-probability, laterally displaced nearby lead
     # that may explain the model's deviation. This is a conservative veto,
     # not an obstacle detector or a substitute for longitudinal lead handling.
+    if self._lead_veto(model, target):
+      self.reason = 'displaced lead'
+      return None
+    self.preference_constrained = abs(target - preferred_accel) > 1e-6
+    self.limited = abs(target) > self.MAX_ACCEL
+    self.reason = 'limited' if self.limited else ('correcting' if abs(target) > 1e-6 else 'clear')
+    return clip(target, -self.MAX_ACCEL, self.MAX_ACCEL)
+
+  @staticmethod
+  def _lead_veto(model, target):
     for lead in getattr(model, 'leadsV3', ()):
       if lead.prob > 0.5 and len(lead.x) and len(lead.y):
         x, y = lead.x[0], lead.y[0]
         if (math.isfinite(x) and math.isfinite(y) and 0 < x < 40
             and 0.6 < abs(y) < 3.5 and target * y > 0):
-          self.reason = 'displaced lead'
-          return None
-    self.limited = abs(target) > self.MAX_ACCEL
-    self.reason = 'limited' if self.limited else ('correcting' if abs(target) > 1e-6 else 'clear')
-    return clip(target, -self.MAX_ACCEL, self.MAX_ACCEL)
+          return True
+    return False

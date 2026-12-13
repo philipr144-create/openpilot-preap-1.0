@@ -24,11 +24,12 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
                    max_curvature_rate_override=None,
-                   max_lateral_accel_bonus=0.0) -> tuple[float, bool]:
-  # This function respects ISO lateral jerk and acceleration limits + a max curvature.
-  #
-  # NAP: low-speed intersection turns may supply a bounded curvature-rate
-  # override. Acceleration and absolute-curvature limits below remain unchanged.
+                   max_lateral_accel_bonus=0.0,
+                   actuator_angle_envelope=False) -> tuple[float, bool]:
+  # Standard path applies curvature slew, acceleration and absolute limits.
+  # Authorized angle-controlled city turns can delegate the acceleration
+  # envelope to their mandatory downstream vehicle-model angle limiter.
+  # The absolute curvature bound remains active in either path.
   v_ego = max(v_ego, MIN_SPEED)
 
   stock_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)
@@ -55,7 +56,13 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
 
   max_lat_accel = base_accel + roll_compensation
   min_lat_accel = -base_accel + roll_compensation
-  new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego ** 2, max_lat_accel / v_ego ** 2)
+  # Accepted low-speed angle-controlled city turns use the downstream
+  # vehicle-model angle envelope. Do not unwind a matching model request
+  # solely because this second, roll-adjusted curvature envelope is tighter.
+  # The downstream angle, acceleration and jerk limits remain mandatory.
+  limited_accel = False
+  if not actuator_angle_envelope:
+    new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego ** 2, max_lat_accel / v_ego ** 2)
 
   new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)
   return float(new_curvature), limited_accel or limited_max_curv

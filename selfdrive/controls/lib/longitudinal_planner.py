@@ -30,6 +30,7 @@ from openpilot.selfdrive.controls.lib.cruise_refinement import CruiseRefinement,
 from openpilot.selfdrive.controls.lib.map_stop import MapStop, read_snapshot
 from openpilot.selfdrive.controls.lib.normal_model_stop import NormalModelStop
 from openpilot.selfdrive.controls.lib.normal_propulsion import NormalPropulsion
+from openpilot.selfdrive.controls.lib.normal_coast_policy import model_requests_drive
 from openpilot.selfdrive.controls.lib.model_forecast import assess_model_forecast, assess_model_intent
 from openpilot.selfdrive.controls.lib.acceleration_handoff import braking_priority, UnifiedCruiseSmoother, PersonalityAccelerationLimit, MovingEngagement
 from openpilot.selfdrive.controls.lib.road_longitudinal import RoadCurveGuard, LeadRecoveryGuard, curve_speed_profile
@@ -562,6 +563,8 @@ class LongitudinalPlanner:
     self.map_stop = MapStop()
     self.normal_model_stop = NormalModelStop(dt)
     self.turn_propulsion = TurnPropulsionPlan()
+    from openpilot.selfdrive.controls.lib.turn_coordination import CoordinatedTurnPropulsion
+    self.coordinated_turn_propulsion = CoordinatedTurnPropulsion()
     self.normal_propulsion = NormalPropulsion(dt)
     self.normal_propulsion_recovery = False
     self.cruise_refinement = CruiseRefinement(dt)
@@ -582,6 +585,13 @@ class LongitudinalPlanner:
     self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist") if self._is_preap else False
     self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade") if self._is_preap else False
     self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits") if self._is_preap else False
+    if self._is_preap:
+      from opendbc.car.tesla.preap.lead_closing_assist import LeadClosingAssist, read_lead_closing_assist
+      self.lead_closing_assist = LeadClosingAssist()
+      self.lead_closing_assist_enabled = read_lead_closing_assist()
+    else:
+      self.lead_closing_assist = None
+      self.lead_closing_assist_enabled = False
     self._frame = 0
 
     self.a_desired = init_a
@@ -851,6 +861,9 @@ class LongitudinalPlanner:
       self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist")
       self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade")
       self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits")
+      if self._is_preap:
+        from opendbc.car.tesla.preap.lead_closing_assist import read_lead_closing_assist
+        self.lead_closing_assist_enabled = read_lead_closing_assist()
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
@@ -1218,10 +1231,22 @@ class LongitudinalPlanner:
         self.exp_model_brake_frames = 0
         self.exp_long_state = "OFF"
 
+    # Keep every existing selected MPC/stop request. Only reject additional
+    # regen inferred from gas-pedal probability when the complete, valid
+    # model explicitly requests drive with no predicted near-term speed loss.
+    contradictory_coast = self._is_preap and model_requests_drive(
+      output_a_target_e2e, forecast,
+      valid=sm.all_checks(service_list=['modelV2', 'carState', 'radarState']),
+      blocked=reset_state or force_slow_decel or planning_has_lead
+              or normal_stop_active or map_should_stop
+              or output_should_stop_mpc or output_should_stop_e2e
+              or sm['carState'].gasPressed or sm['carState'].brakePressed
+              or getattr(sm['carState'], 'brake', 0.0) > 0.0)
     if (self._is_preap and self.nap_adaptive_accel
-        and not sm['selfdriveState'].experimentalMode and not effective_allow_throttle):
-      # A model coast preference is a request, not a hard physical ceiling.
-      # Keep its existing speed dependence while using the shared handoff.
+        and not sm['selfdriveState'].experimentalMode and not effective_allow_throttle
+        and not contradictory_coast):
+      # The extra coast preference remains unchanged for genuine braking,
+      # hazards, uncertain forecasts and explicit model coast requests.
       coast_cap = np.interp(v_ego, [MIN_ALLOW_THROTTLE_SPEED, MIN_ALLOW_THROTTLE_SPEED * 2],
                             [accel_clip[1], max(experimental_coast_accel, accel_clip[0])])
       output_a_target = min(output_a_target, coast_cap)
@@ -1230,6 +1255,17 @@ class LongitudinalPlanner:
     self.output_should_stop = self.output_should_stop or map_should_stop
     if map_should_stop and not sm['carState'].gasPressed:
       output_a_target = min(output_a_target, -0.5 if v_ego > 1.0 else -1.0)
+
+    # Lead closing rate anticipatory regen assist (Feature 2)
+    if self._is_preap and getattr(self, 'lead_closing_assist', None) is not None:
+      if not sm['carState'].gasPressed and not reset_state:
+        now_s = sm.logMonoTime['radarState'] / 1e9 if sm.seen.get('radarState') else time.monotonic()
+        closing_cap = self.lead_closing_assist.update(
+          v_ego, sm['radarState'].leadOne, sm['radarState'].leadTwo, now_s,
+          enabled=self.lead_closing_assist_enabled
+        )
+        if closing_cap is not None:
+          output_a_target = min(output_a_target, closing_cap)
 
     # CornerAssist is the sole gate for NAP turn-related longitudinal
     # behavior. Do not apply the old blinker-only -2.5 m/s^2 override: it
@@ -1260,39 +1296,74 @@ class LongitudinalPlanner:
                     /self.CP.steerRatio)/self.CP.wheelbase)
                 if self.CP.steerRatio > 0 and self.CP.wheelbase > 0 else float('nan'))
       direction = ((turn_decision or {}).get('navigation_turn') or {}).get('request',{}).get('direction') if isinstance(((turn_decision or {}).get('navigation_turn') or {}).get('request'),dict) else (turn_decision or {}).get('manual_turn_direction')
-      model_wrong_way = ((-1 if direction == 1 else 1)*model.action.desiredCurvature < -.001)
+      model_wrong_way = (((-1 if direction == 1 else 1)*model.action.desiredCurvature < -.001) if direction in (1, 2) else False)
       inputs_fresh = (sm.all_checks(service_list=['carState','carControl','modelV2','radarState','liveParameters'])
                       and all(0 <= now-sm.logMonoTime[k]/1e9 <= .35
                               for k in ('carState','carControl','modelV2','radarState','liveParameters')))
       angle_offset = sm['liveParameters'].angleOffsetDeg if sm.seen.get('liveParameters', False) else 0.0
       steer_angle_deg = cs.steeringAngleDeg - angle_offset
-      launch_turn = bool(self.nap_turn_propulsion_assist and v_ego < 2.5
-                         and (measured_turn or abs(steer_angle_deg) >= 25.0
-                              or (intent_valid and abs(cs.steeringAngleDeg) >= 15.0)))
+      launch_turn = bool(self.nap_turn_propulsion_assist and v_ego < 3.0
+                         and (measured_turn or abs(steer_angle_deg) >= 20.0
+                              or (intent_valid and (abs(cs.steeringAngleDeg) >= 12.0 or abs(model.action.desiredCurvature) >= 0.008))))
       turn_in_progress = bool(self.nap_turn_propulsion_assist and v_ego < 8.0
                               and (abs(steer_angle_deg) >= 20.0 or actual >= 0.005))
       turn_active = measured_turn or launch_turn or turn_in_progress
-      request = self.turn_propulsion.update(float(output_a_target), speed=float(v_ego),
-        target=float(target) if target is not None else float('nan'), actual_curvature=float(actual),
+      from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled
+      use_coordination = coordination_enabled(self._params)
+      selected_propulsion = self.coordinated_turn_propulsion if use_coordination else self.turn_propulsion
+      if use_coordination != getattr(self, '_previous_coordination', False):
+        self.turn_propulsion.reset('MODE_CHANGED')
+        self.coordinated_turn_propulsion.reset('MODE_CHANGED')
+      self._previous_coordination = use_coordination
+      shared_plan = (turn_decision or {}).get('city_turn_plan')
+      extra = {'shared_plan':shared_plan,'model':model} if use_coordination else {}
+      from openpilot.selfdrive.controls.lib.turn_coordination import preparation_cap
+      approach_ready = (isinstance(shared_plan,dict)
+                        and preparation_cap(shared_plan,v_ego) is not None)
+      coordinated_ready = (isinstance(shared_plan,dict) and shared_plan.get('coordination_version') == 1
+                           and intent_valid and (approach_ready or city_turn_cap is not None
+                           and self.corner_assist.turn_plan.owner == 'PLANNER'))
+      turn_blocked = bool(planning_has_lead or self.output_should_stop or output_should_stop_mpc
+                          or output_should_stop_e2e or normal_stop_active or force_slow_decel
+                          or model.action.shouldStop or corner_braking or model_wrong_way
+                          or not forecast.valid or forecast.planned_stop or model_intent.braking_required
+                          or cs.gasPressed or cs.brakePressed or getattr(cs,'brake',0.) > 0.)
+      prop_target = float(target) if target is not None else float('nan')
+      request = selected_propulsion.update(float(output_a_target), speed=float(v_ego),
+        target=prop_target, actual_curvature=float(actual),
         mpc_accel=float(output_a_target_mpc), model_accel=float(output_a_target_e2e),
         upper_accel=float(accel_clip[1]), now=now,
         ready=bool(inputs_fresh and self.corner_assist.config['corner_assist']
-                   and turn_active and cc.longActive and not reset_state
-                   and (intent_valid or launch_turn or turn_in_progress)),
-        blocked=bool(planning_has_lead or self.output_should_stop or output_should_stop_mpc
-                     or output_should_stop_e2e or normal_stop_active or force_slow_decel
-                     or model.action.shouldStop or corner_braking or model_wrong_way
-                     or not forecast.valid or forecast.planned_stop or model_intent.braking_required
-                     or cs.gasPressed or cs.brakePressed or getattr(cs,'brake',0.) > 0.),
+                   and (coordinated_ready if use_coordination else turn_active) and cc.longActive and not reset_state
+                   and (coordinated_ready if use_coordination else (intent_valid or launch_turn or turn_in_progress))),
+        blocked=turn_blocked,
         profile_owned=isinstance((turn_decision or {}).get('city_turn_plan'),dict),
         turn_assist_enabled=self.nap_turn_propulsion_assist,
-        steer_angle_deg=steer_angle_deg)
+        steer_angle_deg=steer_angle_deg, **extra)
+      if (use_coordination and self.nap_turn_propulsion_assist and not selected_propulsion.diagnostic.get('preparing')
+          and selected_propulsion.diagnostic.get('reason') in ('NO_SHARED_SPEED_AUTHORITY', 'BRAKING_OR_NO_MPC_PERMISSION')
+          and inputs_fresh and self.corner_assist.config['corner_assist'] and turn_active and cc.longActive and not reset_state
+          and (intent_valid or launch_turn or turn_in_progress) and not turn_blocked):
+        selected_propulsion = self.turn_propulsion
+        request = selected_propulsion.update(float(output_a_target), speed=float(v_ego),
+          target=prop_target, actual_curvature=float(actual),
+          mpc_accel=float(output_a_target_mpc), model_accel=float(output_a_target_e2e),
+          upper_accel=float(accel_clip[1]), now=now,
+          ready=True, blocked=False,
+          profile_owned=isinstance((turn_decision or {}).get('city_turn_plan'),dict),
+          turn_assist_enabled=self.nap_turn_propulsion_assist,
+          steer_angle_deg=steer_angle_deg)
       output_a_target = request
-      turn_positive_upper = self.turn_propulsion.upper
-      if self.turn_propulsion.diagnostic.get('supporting'):
+      if use_coordination and selected_propulsion.diagnostic.get('preparing'):
+        # Carry preparation through the same grade/handoff bounds as geometry
+        # braking; later recovery helpers cannot counteract this small ceiling.
+        corner_braking = corner_braking or request < 0.
+        corner_accel_limit = min(corner_accel_limit,request) if corner_accel_limit is not None else request
+      turn_positive_upper = selected_propulsion.upper
+      if selected_propulsion.diagnostic.get('supporting'):
         effective_allow_throttle = True
         self.propulsion_allowed = True
-      self.turn_propulsion.diagnostic['gates'] = {
+      selected_propulsion.diagnostic['gates'] = {
         'inputs_fresh': bool(inputs_fresh), 'long_active': bool(cc.longActive),
         'city_turns_enabled': bool(self.corner_assist.config['corner_assist']),
         'intent_valid': bool(intent_valid), 'measured_turn': bool(measured_turn),
@@ -1302,7 +1373,7 @@ class LongitudinalPlanner:
         'model_wrong_way': bool(model_wrong_way)}
       shared_plan=(turn_decision or {}).get('city_turn_plan')
       shared_plan=shared_plan if isinstance(shared_plan,dict) else {}
-      self.turn_propulsion.diagnostic['turn_plan'] = {
+      selected_propulsion.diagnostic['turn_plan'] = {
         'id': shared_plan.get('id'), 'phase': shared_plan.get('phase'),
         'geometry_status': shared_plan.get('geometry_status'),
         'speed_target_mps': target, 'owner': self.corner_assist.turn_plan.owner,
@@ -1311,11 +1382,16 @@ class LongitudinalPlanner:
         'e2e_should_stop': bool(output_should_stop_e2e),
         'normal_stop_active': bool(normal_stop_active),
         'forecast_stop': bool(forecast.planned_stop)}
+      if use_coordination:
+        envelope = getattr(self.corner_assist, 'speed_envelope', None)
+        selected_propulsion.diagnostic['speed_envelope'] = dict(envelope.diagnostic) if envelope is not None else {}
       key = (shared_plan.get('id'), shared_plan.get('phase'),
-             self.turn_propulsion.diagnostic['reason'], self.turn_propulsion.diagnostic['supporting'],
-             tuple(self.turn_propulsion.diagnostic['gates'].items()))
+             selected_propulsion.diagnostic['reason'], selected_propulsion.diagnostic['supporting'],
+             tuple(selected_propulsion.diagnostic['gates'].items()),
+             tuple((selected_propulsion.diagnostic.get('speed_envelope') or {}).get(k)
+                   for k in ('reason','active','steering_owner')))
       if self._frame % 20 == 0 or key != getattr(self, '_turn_long_log_key', None):
-        cloudlog.info('NAP_TURN_LONG %s', json.dumps(self.turn_propulsion.diagnostic, allow_nan=False))
+        cloudlog.info('NAP_TURN_LONG %s', json.dumps(selected_propulsion.diagnostic, allow_nan=False))
         self._turn_long_log_key = key
 
     # Hill support is one bounded REQUEST before the common final handoff.
@@ -1441,9 +1517,13 @@ class LongitudinalPlanner:
     # Negative braking requests always remain below a positive ceiling.
     if turn_positive_upper is not None:
       output_a_target = min(output_a_target, turn_positive_upper)
+    # A fresh braking-only turn constraint also survives grade support and
+    # common handoff. It never restores steering or positive turn propulsion.
+    if self._is_preap and self.corner_assist.speed_braking_limit is not None:
+      output_a_target = min(output_a_target, self.corner_assist.speed_braking_limit)
     self.output_a_target = np.clip(output_a_target, accel_clip[0], accel_clip[1])
     if self._is_preap:
-      self.turn_propulsion.publish(time.monotonic(), self.output_a_target,
+      (self.coordinated_turn_propulsion if getattr(self, "_previous_coordination", False) else self.turn_propulsion).publish(time.monotonic(), self.output_a_target,
         sm['modelV2'].frameId, self.corner_assist.config['corner_assist'], sm['carControl'].longActive)
     # The final command includes all sources and owns the next handoff.
     # Diagnostic contribution is bounded by what survived the common shaping.

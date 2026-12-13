@@ -32,6 +32,10 @@ from opendbc.car.tesla.preap.nap_params import NAPParamKeys, DEFAULTS
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.nap.spoken_status_v2 import read_enabled as read_spoken_enabled, write_enabled as write_spoken_enabled
 from openpilot.selfdrive.ui.onroad.vision_leads import read_enabled as read_vision_leads, write_enabled as write_vision_leads
+from opendbc.car.tesla.preap.lead_closing_assist import (
+  read_lead_closing_assist, write_lead_closing_assist,
+  read_fast_lead_lift, write_fast_lead_lift,
+)
 
 
 class SectionHeader(Widget):
@@ -109,7 +113,7 @@ class NAPLayout(Widget):
     
     self._tesla_gps_toggle = toggle_item(
       "Tesla GPS Assist",
-      description="Prefer Tesla GPS for route position, with comma GPS as fallback.",
+      description="Use motion-corrected Tesla GPS for maps, navigation and curve planning, with comma GPS fallback. Change while parked.",
       initial_state=tesla_gps_enabled(),
       callback=self._on_tesla_gps_assist,
       enabled=self._can_change_tesla_gps_assist(),
@@ -131,9 +135,23 @@ class NAPLayout(Widget):
     self._add_toggle(
       NAPParamKeys.LANE_CENTERING,
       "Lane Centering Assist (Experimental)",
-      "Gently correct toward the detected lane center on clearly marked roads above 20 mph. "
-      "Yields during signaling and driver steering. Off restores normal model steering. "
+      "Gently correct toward your selected lane position on clearly marked roads above 20 mph. "
+      "Works with Lane Clearance Guard, which can constrain the correction near a detected boundary. Yields during turns, signaling and driver steering. "
       "The green path still shows the original model prediction. Changes apply during a trip.",
+    )
+    self._add_toggle(
+      "NAPCityTurnCoordination",
+      "Coordinated City Turns (Experimental)",
+      "Active city-turn preview and speed coordination. Requires City Turns. "
+      "Preserves brake hold, resume and steering override. Off restores existing turn behavior. "
+      "Default off; not road-validated.",
+    )
+    self._add_toggle(
+      "NAPDynamicTurnTracking",
+      "Dynamic Turn Tracking (Experimental)",
+      "Adds bounded steering correction to track the existing model turn path below 25 mph. "
+      "Adjusts with lane confidence and yields to driver steering. Requires City Turns. "
+      "Does not guarantee curb or lane clearance. Default off; not road-validated.",
     )
     self._spoken_status_toggle = toggle_item(
       "Spoken Control Status",
@@ -149,7 +167,7 @@ class NAPLayout(Widget):
       "Lane Clearance Guard (Experimental)",
       "Adds bounded steering correction when the predicted path leaves too little space to a detected lane line. "
       "For clearly marked roads above 20 mph. Yields to driver steering and signaling. "
-      "Replaces the older lane-position adjustment while enabled. Can be switched on or off during a trip; correction ramps in. "
+      "Works with Lane Centering Assist: preserves your preferred lane position when there is space, and constrains the combined correction near a detected boundary. Changes apply during a trip; correction ramps in. "
       "Cannot guarantee lane containment. The green path remains the original model prediction.",
     )
     strength = self._params.get(NAPParamKeys.LANE_CENTERING_STRENGTH, return_default=True)
@@ -232,6 +250,22 @@ class NAPLayout(Widget):
       "Limits added acceleration when the selected following gap is short or vision-lead range is inconsistent. "
       "Braking requests retain priority. Uses the shared smooth recovery. Changes apply during a trip.",
     )
+
+    self._lead_closing_assist_toggle = toggle_item(
+      "Lead Closing Rate Assist",
+      "Anticipates lead vehicle deceleration by applying early regenerative braking when closing fast (closing speed >= 4 mph), reducing latency before stopping.",
+      initial_state=read_lead_closing_assist(),
+      callback=self._on_lead_closing_assist,
+    )
+    self._all_items.append(self._lead_closing_assist_toggle)
+
+    self._fast_pedal_lift_toggle = toggle_item(
+      "Fast Throttle Lift",
+      "Quickly releases accelerator pedal voltage to motor neutral whenever deceleration is commanded, eliminating coast lag before braking or regen.",
+      initial_state=read_fast_lead_lift(),
+      callback=self._on_fast_pedal_lift,
+    )
+    self._all_items.append(self._fast_pedal_lift_toggle)
 
     follow_dist = self._params.get(NAPParamKeys.FOLLOW_DISTANCE, return_default=True)
     self._follow_buttons = multiple_button_item(
@@ -621,6 +655,8 @@ class NAPLayout(Widget):
         self._params.put_bool(key, default)
       elif isinstance(default, (int, float)):
         self._params.put(key, default)
+    self._params.put_bool("NAPCityTurnCoordination", False)
+    self._params.put_bool("NAPDynamicTurnTracking", False)
     # Force Pre-AP is locked on in the panel but DEFAULTS keeps it off
     # for non-UI consumers. Re-apply the lock after the wholesale loop
     # so reset doesn't silently flip the invariant.
@@ -652,10 +688,20 @@ class NAPLayout(Widget):
     pct = 100. * value['engaged'] / total if total else 0.
     return f"{pct:.1f}% · {value['engaged']:,.0f} mi"
 
+  def _on_lead_closing_assist(self, enabled):
+    write_lead_closing_assist(enabled)
+    self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
+
+  def _on_fast_pedal_lift(self, enabled):
+    write_fast_lead_lift(enabled)
+    self._fast_pedal_lift_toggle.action_item.set_state(read_fast_lead_lift())
+
   def _on_vision_leads(self, enabled):
     if not write_vision_leads(enabled):
       gui_app.push_widget(ConfirmDialog("Could not save Vision Lead Diagnostics. Please try again.", "OK"))
     self._vision_leads_toggle.action_item.set_state(read_vision_leads())
+    self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
+    self._fast_pedal_lift_toggle.action_item.set_state(read_fast_lead_lift())
 
   def _on_spoken_status(self, enabled):
     write_spoken_enabled(enabled)
@@ -684,6 +730,8 @@ class NAPLayout(Widget):
     self._tesla_gps_toggle.action_item.set_state(tesla_gps_enabled())
     self._tesla_gps_toggle.action_item.set_enabled(self._can_change_tesla_gps_assist())
     self._vision_leads_toggle.action_item.set_state(read_vision_leads())
+    self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
+    self._fast_pedal_lift_toggle.action_item.set_state(read_fast_lead_lift())
     self._spoken_status_toggle.action_item.set_state(read_spoken_enabled())
     self._spoken_status_toggle.action_item.set_enabled(True)
     self._stats_strip_toggle.action_item.set_state(ui_state.engagement_stats.show_onroad)

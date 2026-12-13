@@ -143,7 +143,7 @@ class CityTurnPlan:
       phase='WAITING'
     elif intent.phase=='EXIT':
       phase='EXIT'
-    elif credible and intent.physical_turn_started:
+    elif intent.physical_turn_started and intent.started is not None:
       phase='TURN'
     elif credible:
       phase='APPROACH'
@@ -153,15 +153,30 @@ class CityTurnPlan:
       phase='ACQUIRE'
     # Profile loss means no invented corner speed. Model/road/stop constraints
     # remain in the ordinary planner; there is no guessed zero-speed fallback.
-    usable=(phase in ('APPROACH','TURN','EXIT','HANDOFF') or phase=='WAITING' and credible) and profile is not None
+    usable=(phase in ('APPROACH','TURN','EXIT','WAITING')
+            and (credible or held) and profile is not None)
     self.last_phase=phase
-    return dict(empty,id=self.identity,phase=phase,direction=direction,owner=owner,
+    result = dict(empty,id=self.identity,phase=phase,direction=direction,owner=owner,
                 owner_key=request['key'] if owner=='navigation' else None,
                 profile=profile if usable else None,reason=intent.reason,
                 acquired=credible,conditioning=intent.started is not None or intent.stop_armed,
                 geometry_status=geometry_status,
                 geometry_age_s=(round(now-self.last_geometry_time,6) if held else 0. if usable else None),
                 measured_heading_deg=round(math.degrees(intent.heading),3))
+    # Short speed preparation belongs to the SAME authorized maneuver. It is
+    # not a geometric corner target and never authorizes steering or launch.
+    if (getattr(intent,'spatial_preview_enabled',False) and phase=='ACQUIRE'
+        and intent.intent_origin=='physical_rolling_preview' and intent.started is not None
+        and not intent.intent_path_acquired and not intent.queue_waiting
+        and 5*.44704 < cs.vEgo <= 26*.44704
+        and finite(intent.rolling_preview_entry_speed)
+        and 5*.44704 < intent.rolling_preview_entry_speed <= 25*.44704
+        and 0<=intent.search_elapsed<=intent.ROLLING_PREVIEW_SECONDS
+        and 0<=intent.search_distance<=intent.ROLLING_PREVIEW_DISTANCE_M):
+      result['approach_prepare'] = dict(version=1,entry_speed_mps=intent.rolling_preview_entry_speed,
+        elapsed_s=round(intent.search_elapsed,6),
+        distance_m=round(intent.search_distance,6))
+    return result
 
 
 def paired_turn_plan(decision, model, now):

@@ -114,7 +114,10 @@ class Soundd:
         written_frames += frames_to_write
         self.current_sound_frame += frames_to_write
 
-    volume = self.current_volume
+    volume = (
+      MAX_VOLUME if getattr(self, "turn_assist_full_volume", False) and self.current_alert == AudibleAlert.promptRepeat
+      else self.current_volume
+    )
     if self.current_alert in (AudibleAlert.engage, AudibleAlert.disengage):
       volume = max(volume, 0.85)
 
@@ -174,6 +177,9 @@ class Soundd:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
           self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
+        self.turn_assist_full_volume = (
+          sm.alive['selfdriveState'] and sm.valid['selfdriveState']
+          and sm['selfdriveState'].alertType == "napTurnAssist/warning")
         self.get_audible_alert(sm)
         if self.spoken is not None:
           self.spoken.update(sm, self.current_alert != AudibleAlert.none or self.selfdrive_timeout_alert,

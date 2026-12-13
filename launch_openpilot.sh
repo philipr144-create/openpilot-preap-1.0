@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 
+# Ensure WebRTC live streaming daemon is active
+if ! systemctl is-active --quiet webrtcd.service; then
+  cp /data/openpilot/webrtcd.service /run/systemd/system/
+  systemctl daemon-reload
+  systemctl restart webrtcd.service
+fi
+
 python3 /data/openpilot/mpp_writer.py &
 exec ./launch_chffrplus.sh
-/data/ngrok http 7070 --url https://statistic-vividly-consent.ngrok-free.dev > /tmp/ngrok.log 2>&1 &

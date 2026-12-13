@@ -34,6 +34,7 @@ from openpilot.common.file_chunker import read_file_chunked
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.navigation_desire import NavigationDesire, NavigationTurnLatch
 from openpilot.selfdrive.controls.lib.turn_steering_gate import matching_signal
+from openpilot.selfdrive.controls.lib.turn_instruction_refresh import TurnInstructionRefresh
 
 
 PROCESS_NAME = "selfdrive.modeld.modeld"
@@ -225,6 +226,10 @@ class ModelState:
     # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
     inputs['desire_pulse'][0] = 0
     new_desire = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
+    if inputs.get('turn_desire_refresh', False):
+      # Only renew the currently selected turn; never manufacture a direction
+      # or change lane-change pulses. prepare_only returned before this point.
+      new_desire[1:3] = inputs['desire_pulse'][1:3]
     self.prev_desire[:] = inputs['desire_pulse']
 
     self.vision_output = self.vision_run(**vision_inputs).contiguous().realize().uop.base.buffer.numpy().flatten()
@@ -314,6 +319,9 @@ def main(demo=False):
 
   from openpilot.selfdrive.controls.lib.city_turn_plan import CityTurnPlan
   city_turn_plan = CityTurnPlan()
+  from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled
+  coordination_last_read = -float("inf")
+  coordination_active = False
   DH = DesireHelper()
   tap_model = TapModel(DH) if CP.carFingerprint == "TESLA_MODEL_S_PREAP" else None
   tap_lane_change_prob = 1.0
@@ -326,6 +334,7 @@ def main(demo=False):
   nav_cleanup_guard = 0
   last_nav_decision = None
   nav_turn_latch = NavigationTurnLatch()
+  turn_instruction_refresh = TurnInstructionRefresh()
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -363,6 +372,17 @@ def main(demo=False):
     sm.update(0)
     DH.refresh_city_turns(time.monotonic())
 
+    coordination_now = time.monotonic()
+    if coordination_now-coordination_last_read >= .1:
+      incoming_coordination = (CP.carFingerprint == "TESLA_MODEL_S_PREAP" and coordination_enabled(params))
+      if incoming_coordination != coordination_active:
+        DH.manual_entry.suspend('COORDINATION_MODE_CHANGED')
+        nav_desire.city_bridge.intent.suspend('COORDINATION_MODE_CHANGED')
+        city_turn_plan.clear()
+      coordination_active = incoming_coordination
+      coordination_last_read = coordination_now
+    DH.manual_entry.spatial_preview_enabled = coordination_active
+    nav_desire.city_bridge.intent.spatial_preview_enabled = coordination_active
     driver_desire = DH.desire
     desire = driver_desire
     nav_inputs_valid = (sm.all_checks(['carState', 'carControl'])
@@ -469,6 +489,12 @@ def main(demo=False):
     frame_id = sm["roadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     lat_delay = sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+    if CP.carFingerprint == "TESLA_MODEL_S_PREAP" and v_ego < 11.0:
+      # liveDelay is calibrated at highway speeds (>= 15 m/s). Trim excessive
+      # highway lookahead at low speed without inflating smaller live delays.
+      low_delay = min(lat_delay, max(0.28, float(CP.steerActuatorDelay) + 0.18))
+      delay_blend = max(0.0, min(1.0, (v_ego - 3.0) / (11.0 - 3.0)))
+      lat_delay = low_delay + delay_blend * max(0.0, lat_delay - low_delay)
     if sm.updated["liveCalibration"] and sm.seen['roadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["liveCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['roadCameraState'].sensor))]
@@ -496,10 +522,35 @@ def main(demo=False):
     if prepare_only:
       cloudlog.error(f"skipping model eval. Dropped {vipc_dropped_frames} frames")
 
+    manual_turn_dir = DH.manual_turn_direction if DH.manual_turns_enabled else 0
+    manual_sign = -1 if manual_turn_dir == 1 else 1
+    manual_curv = getattr(getattr(last_manual_model, 'action', None), 'desiredCurvature', 0.0)
+    actively_turning = (
+      manual_turn_dir in (1, 2)
+      and math.isfinite(manual_curv)
+      and manual_sign * manual_curv >= TurnInstructionRefresh.MAX_ACTIVE_REFRESH_CURVATURE
+    )
+    refresh_turn_instruction = turn_instruction_refresh.update(
+      manual_turn_dir,
+      tap_model.controller if tap_model is not None else None,
+      valid=(not prepare_only and selection_source == 'driver_desire_helper'
+             and DH.manual_turn_command_active and all(DH.manual_turn_gates.values())
+             and 0 <= time.monotonic()-last_manual_model_time <= .15),
+      waiting=DH.manual_entry.queue_waiting and DH.manual_entry.phase == 'ARMED',
+      speed=v_ego, now=time.monotonic(), actively_turning=actively_turning,
+      phase=DH.manual_entry.phase, physical_turn_started=DH.manual_entry.physical_turn_started)
+    if refresh_turn_instruction:
+      cloudlog.info('NAP_TURN_INSTRUCTION_REFRESH frame=%s direction=%s waiting=%s curv=%.5f phase=%s physical_started=%s version=2',
+                    meta_main.frame_id, manual_turn_dir,
+                    bool(DH.manual_entry.queue_waiting and DH.manual_entry.phase == 'ARMED'),
+                    float(manual_curv) if math.isfinite(manual_curv) else 0.0,
+                    DH.manual_entry.phase, DH.manual_entry.physical_turn_started)
+
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
     inputs:dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,
+      'turn_desire_refresh': refresh_turn_instruction,
       'traffic_convention': traffic_convention,
     }
 
@@ -534,6 +585,8 @@ def main(demo=False):
       controller=nav_lease['controller']+nav_lease['key'] if navigation_city else tap_model.controller if tap_model is not None else None,
       direction=nav_lease['direction'] if navigation_city else DH.manual_turn_direction,
       owner=signal_owner, request=nav_lease if navigation_city else None)
+    if coordination_active:
+      shared_turn['coordination_version'] = 1
     nav_desire.record_model_selection(selected_name, selection_source, model_output is not None,
                                       meta_main.frame_id, signal_owner=signal_owner,
                                       tap_enabled=tap_model.enabled if tap_model is not None else False,

@@ -1,0 +1,17 @@
+[Unit]
+Description=Comma Openpilot Native WebRTC Live Streamer
+After=network.target
+
+[Service]
+Type=simple
+User=comma
+Group=comma
+WorkingDirectory=/data/openpilot
+Environment=PYTHONPATH=/data/openpilot:/data/openpilot/teleoprtc_repo
+ExecStart=/usr/local/venv/bin/python3 -m openpilot.system.webrtc.webrtcd --host 0.0.0.0 --port 5001
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

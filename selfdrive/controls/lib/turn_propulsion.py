@@ -41,15 +41,17 @@ class TurnPropulsionPlan:
     abs_steer = abs(steer_angle_deg) if (type(steer_angle_deg) in (int, float) and math.isfinite(steer_angle_deg)) else 0.0
 
     # ── Stop-to-Turn Launch Assist (behind UI toggle) ──
-    if turn_assist_enabled and speed < 2.5 and (abs_steer >= 25.0 or actual_curvature >= 0.005):
+    target_finite = type(target) in (int, float) and math.isfinite(target) and target > 0.
+    if turn_assist_enabled and speed < 2.5 and (abs_steer >= 15.0 or actual_curvature >= 0.004 or (profile_owned and target_finite and target > speed + 0.3)):
       dt = .05 if self.last_time is None else now - self.last_time
       if not 0 < dt <= .15:
         self.reset('STALE_TIMESTEP'); return base
       self.last_time = now
-      steer_intensity = min(1.0, max(0.0, (abs_steer - 25.0) / 75.0))
+      steer_intensity = min(1.0, max(0.0, (abs_steer - 15.0) / 75.0))
       speed_fade = max(0.0, min(1.0, (2.5 - max(0.0, speed)) / 2.5))
       launch_floor = (0.18 + 0.17 * steer_intensity) * speed_fade
-      launch_cap = min(0.40, upper_accel)
+      target_cap = max(0.0, (target - speed) / dt) if target_finite else 0.40
+      launch_cap = min(0.40, upper_accel, target_cap)
       self.upper = launch_cap
       request = min(launch_cap, max(base, launch_floor))
       self.diagnostic = {
@@ -133,9 +135,10 @@ class TurnPropulsionPlan:
 
   def publish(self, now, final_accel, model_frame, city_enabled, long_active,
               path='/dev/shm/nap_turn_longitudinal.json'):
-    if now < self.next_publish:
+    interval = .04 if city_enabled else .2
+    if now < self.next_publish and self.next_publish-now <= interval:
       return
-    self.next_publish = now+.2
+    self.next_publish = now+interval
     name = None
     try:
       point = dict(self.diagnostic)

@@ -16,7 +16,8 @@ from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_specific import CarSpecificEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.selfdrived.events import Events, ET, Alert, AlertStatus, AlertSize, Priority as AlertPriority, VisualAlert, AudibleAlert
+from openpilot.selfdrive.selfdrived.turn_assistance import TurnAssistanceMonitor, TurnDecisionReader
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -448,6 +449,8 @@ class SelfdriveD:
 
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
+    if _car_state is not None:
+      self.turn_assist_car_received = time.monotonic()
     CS = _car_state.carState if _car_state else self.CS_prev
 
     self.sm.update(0)
@@ -503,6 +506,35 @@ class SelfdriveD:
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
                                                                                 self.state_machine.soft_disable_timer, pers])
+    if not hasattr(self, "turn_assistance_monitor"):
+      self.turn_assistance_monitor = TurnAssistanceMonitor()
+      self.turn_decision_reader = TurnDecisionReader()
+    now = time.monotonic()
+    controls = self.sm['controlsState']
+    direction = -1 if CS.leftBlinker and not CS.rightBlinker else 1 if CS.rightBlinker and not CS.leftBlinker else 0
+    turn_help = self.turn_assistance_monitor.update(
+      now,
+      eligible=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+                and self.active and self.sm.all_checks(['carControl', 'modelV2', 'controlsState'])
+                and self.sm['carControl'].latActive
+                and now - getattr(self, 'turn_assist_car_received', -1e9) < .2
+                and CS.canValid and CS.gearShifter == car.CarState.GearShifter.drive
+                and not CS.steerFaultTemporary and not CS.steerFaultPermanent),
+      speed=float(CS.vEgo),
+      direction=direction,
+      model_curvature=float(self.sm['modelV2'].action.desiredCurvature),
+      actual_curvature=float(controls.curvature),
+      driver_override=bool(CS.steeringPressed or CS.steeringDisengage),
+      accel=float(CS.aEgo),
+      decision=self.turn_decision_reader.read(now),
+    )
+    if turn_help and ET.WARNING in self.state_machine.current_alert_types:
+      alert = Alert("CANNOT MAKE TURN", "STEER NOW — TAKE CONTROL",
+                    AlertStatus.userPrompt, AlertSize.full, AlertPriority.HIGH,
+                    VisualAlert.steerRequired, AudibleAlert.promptRepeat, .1)
+      alert.alert_type = "napTurnAssist/warning"
+      alert.event_type = ET.WARNING
+      alerts.append(alert)
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 

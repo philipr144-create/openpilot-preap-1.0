@@ -425,7 +425,37 @@ class HudRenderer(Widget):
         accel=accel,
         lead_distance=self._intent_lead,
       )
+      self._intent_target_label = 'PLAN'
+      from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled, guidance
+      if _params is not None and coordination_enabled(_params) and control_fresh and plan_fresh:
+        from openpilot.selfdrive.controls.lib.curve_comfort import read_curve_comfort
+        if now-getattr(self, '_turn_comfort_read', -1e9) >= .5:
+          self._turn_comfort = read_curve_comfort()
+          self._turn_comfort_read = now
+        feedback = guidance(decision, sm['modelV2'], now,
+          lateral_accel=self._turn_comfort.corner_lateral_accel, decel=self._turn_comfort.corner_max_decel,
+          long_active=bool(control.longActive), gas=bool(car_state.gasPressed),
+          brake=bool(car_state.brakePressed or getattr(car_state,'brake',0.)>0.),
+          steering=bool(car_state.steeringPressed), should_stop=should_stop)
+        if feedback is not None:
+          self._intent_detail, turn_ceiling = feedback
+          self._intent_target = turn_ceiling*speed_conversion if turn_ceiling is not None else None
+          self._intent_target_label = 'TURN MAX'
       self._intent_accel = accel
+      from openpilot.selfdrive.controls.lib.turn_context import city_turns_enabled
+      from openpilot.selfdrive.controls.lib.city_turn_policy import driver_feedback
+      if _params is not None and city_turns_enabled(_params):
+        status = self._read_nav_file('/dev/shm/nap_turn_longitudinal.json',now,'producer_mono',.15) or {}
+        city_status = driver_feedback(car_state,control,sm['modelV2'],decision,status,now,
+          city_enabled=True,valid=bool(control_fresh and plan_fresh),should_stop=should_stop)
+        if city_status is not None:
+          self._intent_title = city_status['title']
+          self._intent_source = city_status['source']
+          self._intent_detail = city_status['detail']
+          self._intent_kind = city_status['kind']
+          target = city_status['target_mps']
+          self._intent_target = target*speed_conversion if target is not None else None
+          self._intent_target_label = 'TURN MAX' if target is not None else 'PLAN'
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
       self._intent_title = 'INTENT UNAVAILABLE'
       self._intent_source = 'WAITING'
@@ -440,6 +470,7 @@ class HudRenderer(Widget):
       'idle': rl.Color(145, 155, 149, 255),
       'driver': rl.Color(255, 190, 80, 255),
       'stop': rl.Color(255, 105, 95, 255),
+      'takeover': rl.Color(255, 105, 95, 255),
       'turn': rl.Color(190, 125, 255, 255),
       'lead': rl.Color(80, 205, 255, 255),
       'model': rl.Color(70, 220, 225, 255),
@@ -478,7 +509,7 @@ class HudRenderer(Widget):
     metrics = []
     if self._intent_target is not None:
       unit = 'KM/H' if ui_state.is_metric else 'MPH'
-      metrics.append(f'PLAN {round(self._intent_target):.0f} {unit}')
+      metrics.append(f'{getattr(self, "_intent_target_label", "PLAN")} {round(self._intent_target):.0f} {unit}')
     if self._intent_accel <= -0.05:
       metrics.append(f'DECEL {self._intent_accel:.1f} m/s²')
     elif self._intent_accel >= 0.05:

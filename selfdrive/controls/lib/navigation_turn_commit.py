@@ -90,6 +90,11 @@ class NavigationTurnCommit:
       if not 0.0 <= age <= MAX_DECISION_AGE_S:
         return
 
+      mode = (d.get('city_turn_plan') or {}).get('coordination_version') == 1
+      if mode != getattr(self, '_coordination_mode', False):
+        self.manual.reset()
+        self.navigation_geometry.suspend()
+      self._coordination_mode = mode
       self.decision = d
 
     except (OSError, ValueError, TypeError, AttributeError):
@@ -757,6 +762,49 @@ class ManualTurnCommit:
       return ManualTurnCommit.EARLY_CURVATURE_FLOOR
 
   @staticmethod
+  def entry_seed_ceiling(model, sign):
+    """Bound added entry steering by the current near-path shape.
+
+    A future bend establishes turn intent, not the location to start steering.
+    Compare an origin-tangent circular arc with both the lateral displacement
+    and heading of each nearby path sample. A straight/opposing prefix gives
+    no synthetic seed. This bounds only added steering; it is not a road or
+    whole-vehicle clearance certificate.
+    """
+    try:
+      xs, ys, ts = list(model.position.x), list(model.position.y), list(model.position.t)
+      yaw = list(model.orientation.z)
+      if (sign not in (-1, 1) or not 3 <= len(xs) <= 64
+          or not len(xs) == len(ys) == len(ts) == len(yaw)
+          or not all(math.isfinite(v) for v in (*xs, *ys, *ts, *yaw))
+          or ts[0] != 0 or any(b <= a for a, b in zip(ts, ts[1:]))):
+        return 0.0
+      cosine, sine = math.cos(yaw[0]), math.sin(yaw[0])
+      distance = 0.0
+      limits = []
+      for i in range(1, len(xs)):
+        step = math.hypot(xs[i] - xs[i-1], ys[i] - ys[i-1])
+        if step > 40.0:
+          return 0.0
+        distance += step
+        if ts[i] > 1.5 or distance > 6.0:
+          break
+        if distance < 0.5:
+          continue
+        dx, dy = xs[i] - xs[0], ys[i] - ys[0]
+        forward = cosine * dx + sine * dy
+        lateral = sign * (-sine * dx + cosine * dy)
+        heading = sign * (yaw[i] - yaw[0])
+        if forward <= 0.25 or lateral <= 0.0 or not 0.0 < heading <= math.pi / 2:
+          return 0.0
+        # Exact curvature of a circle tangent to the origin heading and
+        # passing through this point, plus an independent heading bound.
+        limits.extend((2.0 * lateral / (forward**2 + lateral**2), heading / distance))
+      return min(ManualTurnCommit.SEED_MAX_CURVATURE, *limits) if limits else 0.0
+    except (AttributeError, TypeError, ValueError, OverflowError):
+      return 0.0
+
+  @staticmethod
   def entry_evidence(model, sign, speed):
     """Require the credible turn to start in the near path, not at its horizon."""
     evidence = ManualTurnCommit.path_evidence(
@@ -827,7 +875,18 @@ class ManualTurnCommit:
       self.state = "MANUAL WAIT FRESH DATA"
       return curvature
     phase=life.get('phase') if isinstance(nav,dict) else decision.get('manual_turn_phase')
-    if phase is not None and phase not in ('TURN', 'EXIT'):
+    # A moving queue-labelled maneuver can enter a visible corner below
+    # the queue's 6 mph release threshold. Require the existing independent
+    # directional geometry; all ownership, freshness and safety gates below
+    # still apply. Standstill and straight/opposite paths remain unseeded.
+    moving_wait_entry = (
+      not isinstance(nav, dict)
+      and phase == 'ARMED'
+      and decision.get('manual_turn_reason') == 'WAITING_FOR_TURN_ENTRY'
+      and math.isfinite(cs.vEgo) and .3 < cs.vEgo <= COMMIT_SPEED_MPH * CV.MPH_TO_MS
+      and self.directional_entry_evidence(model, sign, cs.vEgo)
+    )
+    if phase is not None and phase not in ('TURN', 'EXIT') and not moving_wait_entry:
       if phase in ('COMPLETE', 'CANCELLED'):
         self.cancel()
       else:
@@ -1008,6 +1067,11 @@ class ManualTurnCommit:
       self.state = 'MANUAL MODEL CONTINUATION'
       return curvature
 
+    # Every added entry request needs support in this current near path.
+    # Do not retain a seed from an earlier frame or a distant bend.
+    entry_seed_limit = self.entry_seed_ceiling(model, sign)
+    self.floor = min(self.floor, entry_seed_limit)
+
     if intent_seed_grace:
       ramp = min(
         1.0,
@@ -1016,6 +1080,7 @@ class ManualTurnCommit:
       seed = min(
         self.EARLY_CURVATURE_FLOOR,
         self.MAX_ACCEL / cs.vEgo**2,
+        entry_seed_limit,
       ) * ramp
 
       self.active = True
@@ -1068,17 +1133,22 @@ class CityTurnIntent:
   search budget. It is a motion heuristic, not traffic-light recognition.
   """
 
+  spatial_preview_enabled = False
+  ROLLING_PREVIEW_SECONDS = 2.0
+  ROLLING_PREVIEW_DISTANCE_M = 25.0
+
   LOW_INTENT_START_SPEED = 5.0 * CV.MPH_TO_MS
   LOW_INTENT_MAX_DISTANCE = 100.0
   # Offline candidate admission limits; not validated for deployment.
   ROLLING_INTENT_START_SPEED = 25.0 * CV.MPH_TO_MS
   ROLLING_APPROACH_SECONDS = 1.5
   ROLLING_APPROACH_SPEED_DROP = 0.5
-  ROLLING_APPROACH_HOLD_SECONDS = 1.0
+  ROLLING_APPROACH_HOLD_SECONDS = 2.5
   ROLLING_APPROACH_REBOUND = 0.25
+  ROLLING_APPROACH_TOTAL_DROP = 1.0
   QUEUE_ENTER_SPEED = 5.0 * CV.MPH_TO_MS
   QUEUE_EXIT_SPEED = 6.0 * CV.MPH_TO_MS
-  QUEUE_TURN_HEADING = math.radians(3)
+  QUEUE_TURN_HEADING = math.radians(10)
   QUEUE_TURN_CURVATURE = .008
 
   def __init__(self):
@@ -1110,6 +1180,7 @@ class CityTurnIntent:
     self.approach_samples = []
     self.last_slowing = None
     self.last_slowing_speed = None
+    self.peak_blinker_speed = None
     self.authorization_trace = {}
     self.queue_waiting = False
     self.physical_turn_started = False
@@ -1118,6 +1189,7 @@ class CityTurnIntent:
     self.active_elapsed = 0.
     self.waiting_elapsed = 0.
     self.intent_origin = 'none'
+    self.rolling_preview_entry_speed = None
     self.turn_started = None
     self.last_gates = {}
     self.last_event = None
@@ -1190,10 +1262,13 @@ class CityTurnIntent:
     if transient_unavailable:
       self.suspend('INPUTS_UNAVAILABLE')
       return False
-    # Stopping after physical turn entry still relinquishes the old motion
-    # commitment. Before entry, a normal queue stop retains pending intent.
-    if self.started is not None and self.physical_turn_started and math.isfinite(speed) and speed <= 0.3:
-      self.suspend()
+    # A stop after physical entry must not restart acquisition on the same
+    # signal. Only an exit already being confirmed can finish its dwell.
+    stopped_in_turn = (self.started is not None and self.physical_turn_started
+                       and math.isfinite(speed) and speed <= 0.3)
+    if stopped_in_turn and self.exit_since is None:
+      self.cancel('STOPPED_AFTER_TURN_ENTRY')
+      return False
     stationary_wait = bool(stationary_wait and math.isfinite(speed) and speed <= .3
                            and not self.physical_turn_started)
     if ((not authorized and not stationary_wait) or self.blocked or not math.isfinite(speed)
@@ -1209,6 +1284,12 @@ class CityTurnIntent:
       require_raw_direction=False,
       continuing=self.started is not None,
     )
+    if (self.spatial_preview_enabled and evidence is not None and not evidence[0]
+        and speed <= self.ROLLING_INTENT_START_SPEED):
+      from openpilot.selfdrive.controls.lib.turn_coordination import spatial_preview
+      preview = spatial_preview(model, sign)
+      if preview is not None:
+        evidence = preview
     if evidence is None:
       self.suspend('MODEL_GEOMETRY_UNAVAILABLE')
       return False
@@ -1282,6 +1363,9 @@ class CityTurnIntent:
           self.complete(exit_mode)
           return False
       else:
+        if stopped_in_turn:
+          self.cancel('STOPPED_AFTER_TURN_ENTRY')
+          return False
         self.exit_since = None
         self.exit_mode = None
         self.phase = 'TURN' if self.started is not None else 'ARMED'
@@ -1297,25 +1381,43 @@ class CityTurnIntent:
       self.approach_samples.append((now, speed))
       self.approach_samples = [(t, v) for t, v in self.approach_samples
                                if 0 <= now-t <= self.ROLLING_APPROACH_SECONDS + .5][-50:]
-      older = [(t, v) for t, v in self.approach_samples if now-t >= self.ROLLING_APPROACH_SECONDS]
+      older = [(t, v) for t, v in self.approach_samples if now-t >= 0.5]
       recent = [v for t, v in self.approach_samples if now-t <= .5]
       rebound = bool(recent) and speed > min(recent) + self.ROLLING_APPROACH_REBOUND
-      speed_drop = older[-1][1] - speed if older else None
-      if speed_drop is not None and speed_drop >= self.ROLLING_APPROACH_SPEED_DROP and not rebound:
+      if rebound or not authorized:
+        self.peak_blinker_speed = speed if authorized else None
+      else:
+        self.peak_blinker_speed = speed if self.peak_blinker_speed is None else max(self.peak_blinker_speed, speed)
+      total_drop = None if self.peak_blinker_speed is None else self.peak_blinker_speed - speed
+      speed_drop = max(v for _, v in older) - speed if older else None
+      if ((speed_drop is not None and speed_drop >= self.ROLLING_APPROACH_SPEED_DROP)
+          or (total_drop is not None and total_drop >= self.ROLLING_APPROACH_TOTAL_DROP)) and not rebound:
         self.last_slowing, self.last_slowing_speed = now, speed
       slowing_age = None if self.last_slowing is None else now-self.last_slowing
       approach_held = (slowing_age is not None and 0 <= slowing_age <= self.ROLLING_APPROACH_HOLD_SECONDS
                        and speed <= self.last_slowing_speed + self.ROLLING_APPROACH_REBOUND and not rebound)
-      # The newly admitted 18–25 mph band needs a matching corner, so a
-      # slowing manual lane change does not gain automatic turn conditioning.
+      # Slowing below 25 mph with a sustained deceleration drop (>= 1.0 m/s)
+      # breaks the unconditioned-model deadlock where the neural path predicts
+      # straight ahead until <= 18 mph, while keeping gentle < 1.0 m/s drifts gated.
+      sustained_slowing = total_drop is not None and total_drop >= self.ROLLING_APPROACH_TOTAL_DROP
       rolling_ready = (speed <= self.ROLLING_INTENT_START_SPEED and approach_held
                        and (speed <= 18.0 * CV.MPH_TO_MS
+                            or sustained_slowing
                             or self.obvious_future_corner(model, sign) and raw >= 0))
+      # A classified full-stalk request is already authorized by the caller.
+      # In coordinated mode, allow a bounded model-conditioning preview at
+      # steady city speed. Requiring speed to fall first deadlocks against
+      # cruise holding the approach speed. This creates no acquired path,
+      # steering seed, speed target, stop release or propulsion permission.
+      rolling_preview = (self.spatial_preview_enabled and authorized
+                         and self.LOW_INTENT_START_SPEED < speed <= self.ROLLING_INTENT_START_SPEED)
       self.last_gates = {'path_credible': bool(credible), 'signed_heading_deg': math.degrees(evidence[1]),
                          'signed_model_curvature': evidence[2], 'low_speed': speed <= self.LOW_INTENT_START_SPEED,
                          'rolling_approach': bool(rolling_ready), 'rolling_speed_limit_mps': self.ROLLING_INTENT_START_SPEED,
                          'approach_speed_drop_mps': speed_drop, 'slowing_evidence_age_s': slowing_age,
                          'approach_evidence_held': bool(approach_held), 'speed_rebound': rebound}
+      if self.spatial_preview_enabled:
+        self.last_gates['rolling_preview'] = bool(rolling_preview)
       # High-speed approach gathers history and a geometry lock only. Never
       # condition the model above the existing steering admission ceiling.
       if speed > self.ROLLING_INTENT_START_SPEED and self.started is None:
@@ -1333,7 +1435,7 @@ class CityTurnIntent:
         return False
       # Intent can begin while stopped/creeping, after six fresh frames.
       # Requesting a model direction never arms a blind actuator turn floor.
-      if (speed <= self.LOW_INTENT_START_SPEED or rolling_ready) and self.started is None:
+      if (speed <= self.LOW_INTENT_START_SPEED or rolling_ready or rolling_preview) and self.started is None:
         if self.stop_intent_since is None:
           self.stop_intent_since = now
         self.stop_intent_frames += 1
@@ -1343,7 +1445,10 @@ class CityTurnIntent:
           and now - self.stop_intent_since >= ManualTurnCommit.EVIDENCE_SECONDS
         ):
           self.stop_armed = True
-          self.intent_origin = 'physical_low_speed' if speed <= self.LOW_INTENT_START_SPEED else 'physical_rolling_approach'
+          self.intent_origin = ('physical_low_speed' if speed <= self.LOW_INTENT_START_SPEED else
+                                'physical_rolling_approach' if rolling_ready else 'physical_rolling_preview')
+          if self.intent_origin=='physical_rolling_preview':
+            self.rolling_preview_entry_speed=speed
 
       elif self.started is None and not self.stop_armed:
         self.stop_intent_since = None
@@ -1359,18 +1464,36 @@ class CityTurnIntent:
           and self.search_elapsed < ManualTurnCommit.MAX_SECONDS
           and self.search_distance <= self.LOW_INTENT_MAX_DISTANCE
         )
-        brief_geometry_gap = (self.last_evidence is not None
+        rolling_preview_grace = (self.intent_origin == 'physical_rolling_preview'
+                                 and not self.intent_path_acquired
+                                 and self.search_elapsed <= self.ROLLING_PREVIEW_SECONDS
+                                 and self.search_distance <= self.ROLLING_PREVIEW_DISTANCE_M)
+        if (self.intent_origin == 'physical_rolling_preview' and not self.intent_path_acquired
+            and not rolling_preview_grace):
+          self.cancel('ROLLING_PREVIEW_NO_PATH')
+          return False
+        dead_straight_revoke = (
+          not self.started_from_stop and not self.queue_waiting
+          and self.heading < ManualTurnCommit.EXIT_MIN_HEADING
+          and abs(evidence[1]) < math.radians(2)
+          and abs(evidence[2]) < 0.004
+          and ManualTurnCommit.turn_exit_evidence(
+            model, getattr(getattr(model, "action", None), "desiredCurvature", 0.0)
+          )
+        )
+        brief_geometry_gap = (not dead_straight_revoke and self.last_evidence is not None
                               and now - self.last_evidence <= ManualTurnCommit.HOLD_SECONDS)
-        if not (stop_grace or brief_geometry_gap):
+        if not (stop_grace or rolling_preview_grace or brief_geometry_gap):
           self.cancel('PATH_CREDIBILITY_LOST')
           return False
-        if stop_grace:
+        if stop_grace or rolling_preview_grace:
           self.last_evidence = now
 
       entry_ok = (
         self.started is not None
         or ManualTurnCommit.directional_entry_evidence(model, sign, speed)
         or self.obvious_future_corner(model, sign)
+        or self.spatial_preview_enabled and credible and raw >= 0
       )
       self.last_gates['path_entry'] = bool(entry_ok)
       self.turn_locked = bool(credible and raw >= 0 and entry_ok
@@ -1396,7 +1519,7 @@ class CityTurnIntent:
         self.frames = 0
     if self.stop_armed and speed > 0.3 and self.started is None:
       self.started = now
-      self.started_from_stop = True
+      self.started_from_stop = self.intent_origin != 'physical_rolling_preview'
       self.last_evidence = now
       self.stop_armed = False
 
@@ -1409,7 +1532,9 @@ class CityTurnIntent:
     # the car rolled several feet into the intersection before the model was
     # finally told which direction the physical blinker intended.
     if speed <= 0.3:
-      if self.stop_armed or self.queue_waiting and self.started is not None:
+      if stopped_in_turn:
+        return False
+      if self.stop_armed or (self.queue_waiting and self.started is not None):
         self.phase, self.reason = 'ARMED', 'WAITING_FOR_TURN_ENTRY'
         return True
       return False

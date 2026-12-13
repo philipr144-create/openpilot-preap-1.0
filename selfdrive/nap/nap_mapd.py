@@ -11,6 +11,12 @@ import cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.curve_comfort import read_curve_comfort, road_curve_speed
 from openpilot.selfdrive.nap.offline_roads import OfflineRoadStore
+try:
+    from openpilot.selfdrive.nap.tesla_localization import select_fix as select_position_fix
+except Exception:
+    def select_position_fix(now, comma_fix):
+        return comma_fix, {'reason': 'optional_tesla_selector_unavailable', 'selected_source': (comma_fix or {}).get('source')}
+
 
 
 SNAPSHOT = "/dev/shm/nap_map_context.json"
@@ -1166,46 +1172,79 @@ def load_learned_signs():
     pass
   return []
 
-def record_learned_sign(lat, lon, speed_mps, learned_signs, heading_deg=None):
-  if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and isinstance(speed_mps, (int, float))):
+def record_learned_sign(lat, lon, speed_mps, learned_signs, heading_deg=None, metadata=None):
+  """Persist an MPP change observation, retaining source and position quality."""
+  values=(lat,lon,speed_mps)
+  if any(type(v) not in (int,float) or not math.isfinite(v) for v in values):
     return learned_signs
-  if speed_mps <= 0 or speed_mps > 50:
+  if not -90 <= lat <= 90 or not -180 <= lon <= 180 or not 0 < speed_mps <= 50:
     return learned_signs
-  for s in learned_signs:
-    if abs(s.get("lat", 0) - lat) < 0.00045 and abs(s.get("lon", 0) - lon) < 0.00055:
-      s_heading = s.get("heading_deg", s.get("bearing_deg"))
-      if heading_deg is not None and s_heading is not None:
-        if abs(angle_diff_deg(s_heading, heading_deg)) > 65.0:
-          continue
-      s["speed_mps"] = round(speed_mps, 2)
-      s["speed_mph"] = round(speed_mps * 2.236936, 1)
-      s["time"] = time.time()
-      if heading_deg is not None:
-        s["heading_deg"] = round(heading_deg, 1)
-      _save_learned_signs(learned_signs)
-      return learned_signs
-  entry = {
-    "lat": round(lat, 5),
-    "lon": round(lon, 5),
-    "speed_mps": round(speed_mps, 2),
-    "speed_mph": round(speed_mps * 2.236936, 1),
-    "time": time.time(),
-  }
-  if heading_deg is not None:
-    entry["heading_deg"] = round(heading_deg, 1)
-  learned_signs.append(entry)
-  _save_learned_signs(learned_signs)
-  return learned_signs
+  if heading_deg is not None and (type(heading_deg) not in (int,float) or not math.isfinite(heading_deg) or not 0 <= heading_deg < 360):
+    return learned_signs
+  updated=[dict(v) for v in learned_signs]
+  entry=None
+  for candidate in updated:
+    if abs(candidate.get("lat",0)-lat)<.00045 and abs(candidate.get("lon",0)-lon)<.00055:
+      heading=candidate.get("heading_deg",candidate.get("bearing_deg"))
+      if heading_deg is not None and heading is not None and abs(angle_diff_deg(heading_deg,heading))>65:
+        continue
+      entry=candidate;break
+  if entry is None:
+    entry={};updated.append(entry)
+  entry.update(lat=round(lat,5),lon=round(lon,5),speed_mps=round(speed_mps,2),
+               speed_mph=round(speed_mps*2.236936,1),time=time.time())
+  if heading_deg is not None:entry['heading_deg']=round(heading_deg,1)
+  if metadata:entry.update(metadata)
+  return updated if _save_learned_signs(updated) else learned_signs
+
 
 def _save_learned_signs(learned_signs):
+  import tempfile
+  temp_name=None
   try:
-    import tempfile
-    with tempfile.NamedTemporaryFile("w", dir="/data", delete=False) as tf:
-      json.dump(learned_signs, tf)
-      temp_name = tf.name
-    os.replace(temp_name, LEARNED_SIGNS_PATH)
-  except Exception:
-    pass
+    destination=os.path.abspath(LEARNED_SIGNS_PATH)
+    with tempfile.NamedTemporaryFile("w",dir=os.path.dirname(destination),delete=False) as stream:
+      temp_name=stream.name
+      json.dump(learned_signs,stream,allow_nan=False)
+      stream.flush();os.fsync(stream.fileno())
+    os.chmod(temp_name,0o600)
+    os.replace(temp_name,destination)
+    return True
+  except (OSError,ValueError,TypeError):
+    return False
+  finally:
+    if temp_name and os.path.exists(temp_name):
+      try:os.unlink(temp_name)
+      except OSError:pass
+
+
+class MppTransitionCache:
+  """Observe fresh MPP values in the existing map loop; no subscriptions."""
+  def __init__(self):self.last_value=None;self.last_seen=None;self.last_error=None
+  def observe(self,value,file_age,fix,now,records):
+    if (type(value) not in (int,float) or not math.isfinite(value) or not 0<value<=50
+        or not 0<=file_age<=2.):
+      self.last_value=None;self.last_seen=None;return records
+    baseline=self.last_value;last_seen=self.last_seen
+    self.last_value=value;self.last_seen=now
+    # First reading after startup/outage is a baseline, not a new boundary.
+    if baseline is None or last_seen is None or not 0<=now-last_seen<=3. or abs(value-baseline)<=.5:
+      return records
+    try:
+      point=fix['point'];stamp=fix['mono'];heading=fix['bearing_deg'];accuracy=fix.get('accuracy_m')
+      if (not 0<=now-stamp<=1.5 or len(point)!=2 or type(heading) not in (int,float)
+          or not math.isfinite(heading) or not 0<=heading<360
+          or type(accuracy) not in (int,float) or not math.isfinite(accuracy) or not 0<accuracy<=35):
+        return records
+      metadata={'source':'tesla_mpp_transition','physical_sign_location_verified':False,
+                'position_source':fix.get('source'),'position_uncertainty_m':accuracy,
+                'observed_mono':now,'position_mono':stamp,'previous_limit_mps':baseline,
+                'boundary_kind':'mpp_value_change','boundary_timing_verified':False}
+      updated=record_learned_sign(point[1],point[0],value,records,heading_deg=heading,metadata=metadata)
+      self.last_error='cache_write_failed' if updated is records else None
+      return updated
+    except (KeyError,TypeError,ValueError):return records
+
 
 def get_way_speed_mps(way):
   if not way or not hasattr(way, "tags") or not isinstance(way.tags, dict):
@@ -1213,15 +1252,76 @@ def get_way_speed_mps(way):
   explicit = parse_speed_mps(way.tags.get("maxspeed"))
   if explicit is not None:
     return explicit
-  return DEFAULT_HIGHWAY_SPEEDS_MPS.get(way.tags.get("highway"))
+  return None  # Road classification is not an observed legal speed limit.
 
-def find_upcoming_speed_limit(geom, ways, current_way, learned_signs=None, current_bearing=None, current_lat=None, current_lon=None):
+def _nap_match_transition_on_path(geom, sign):
+  """Project a learned MPP transition onto the forward road corridor."""
+  try:
+    accuracy = float(sign["position_uncertainty_m"])
+    lat, lon = float(sign["lat"]), float(sign["lon"])
+    if not all(math.isfinite(v) for v in (accuracy, lat, lon)):
+      return None
+    if not 0 < accuracy <= 25:
+      return None
+  except (KeyError, ValueError, TypeError):
+    return None
+
+  lateral_limit = min(12.0, max(7.0, accuracy * 0.7))
+  best = None
+  heading = sign.get("heading_deg", sign.get("bearing_deg"))
+
+  for a, b in zip(geom, geom[1:]):
+    try:
+      if a.get("way_id") != b.get("way_id"):
+        continue
+      alat, alon = float(a["lat"]), float(a["lon"])
+      blat, blon = float(b["lat"]), float(b["lon"])
+      da, db = float(a["distance"]), float(b["distance"])
+      if not all(math.isfinite(v) for v in (alat, alon, blat, blon, da, db)):
+        continue
+      if db <= da:
+        continue
+
+      vx, vy = local_xy(blat, blon, alat, alon)
+      px, py = local_xy(lat, lon, alat, alon)
+      length2 = vx * vx + vy * vy
+      if length2 < 0.01:
+        continue
+
+      t = max(0.0, min(1.0, (px * vx + py * vy) / length2))
+      along = da + t * (db - da)
+      if not 15 <= along <= 350:
+        continue
+
+      cross = math.hypot(px - t * vx, py - t * vy)
+      if cross > lateral_limit:
+        continue
+
+      direction = (math.degrees(math.atan2(vx, vy)) + 360.0) % 360.0
+      if heading is not None and abs(angle_diff_deg(float(heading), direction)) > 35:
+        continue
+
+      if best is None or cross < best[0]:
+        best = (cross, along)
+    except (KeyError, ValueError, TypeError, OverflowError):
+      continue
+
+  return best[1] if best is not None else None
+
+
+def find_upcoming_speed_limit(geom, ways, current_way, learned_signs=None, current_bearing=None, current_lat=None, current_lon=None, current_limit_mps=None):
   """Detect forward speed limit drops along the mapped path for anticipatory coast/decel."""
   if not geom or not current_way:
     return None
 
   ways_dict = ways if isinstance(ways, dict) else {w.id: w for w in ways}
-  current_speed = get_way_speed_mps(current_way)
+  current_speed = (
+    float(current_limit_mps)
+    if isinstance(current_limit_mps, (int, float))
+    and math.isfinite(current_limit_mps)
+    and 0 < current_limit_mps <= 50
+    else get_way_speed_mps(current_way)
+  )
 
   # 1. Check forward learned physical signs along geometry & vehicle corridor
   if learned_signs:
@@ -1231,6 +1331,8 @@ def find_upcoming_speed_limit(geom, ways, current_way, learned_signs=None, curre
 
     candidates = []
     for sign in learned_signs:
+      if sign.get('source') not in (None,'tesla_can_limit_change','tesla_mpp_transition','verified_physical_sign'):
+        continue
       s_lat, s_lon = sign.get("lat"), sign.get("lon")
       s_mps = sign.get("speed_mps")
       s_heading = sign.get("heading_deg", sign.get("bearing_deg"))
@@ -1238,37 +1340,21 @@ def find_upcoming_speed_limit(geom, ways, current_way, learned_signs=None, curre
         continue
 
       # Only consider signs lower than current speed
-      if current_speed is not None and s_mps >= current_speed - 0.5:
+      if current_speed is None or s_mps >= current_speed - 0.5:
         continue
+      if sign.get("source") == "tesla_mpp_transition":
+        previous = sign.get("previous_limit_mps")
+        if (not isinstance(previous, (int, float))
+            or not math.isfinite(previous)
+            or s_mps >= previous - 0.5):
+          continue
 
       # Heading check
       if s_heading is not None and current_bearing is not None:
         if abs(angle_diff_deg(current_bearing, s_heading)) > 65.0:
           continue
 
-      # Check direct forward distance and corridor alignment from vehicle
-      matched_dist = None
-      if lat0 is not None and lon0 is not None and current_bearing is not None:
-        dx, dy = local_xy(s_lat, s_lon, lat0, lon0)
-        direct_dist = math.hypot(dx, dy)
-        if 15.0 <= direct_dist <= 350.0:
-          bearing_to_sign = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
-          angle_to_sign = abs(angle_diff_deg(current_bearing, bearing_to_sign))
-          lateral_dist = abs(direct_dist * math.sin(math.radians(angle_to_sign)))
-          if angle_to_sign <= 35.0 and lateral_dist <= 25.0:
-            matched_dist = direct_dist
-
-      # Also check discrete points in geom (for curving roads)
-      if matched_dist is None:
-        for pt in geom:
-          dist = pt.get("distance", 0.0)
-          if dist < 15.0 or dist > 350.0:
-            continue
-          pt_lat, pt_lon = pt.get("lat"), pt.get("lon")
-          if pt_lat is not None and pt_lon is not None:
-            if abs(pt_lat - s_lat) < 0.00060 and abs(pt_lon - s_lon) < 0.00075:
-              matched_dist = dist
-              break
+      matched_dist = _nap_match_transition_on_path(geom, sign)
 
       if matched_dist is not None:
         candidates.append({
@@ -1278,6 +1364,8 @@ def find_upcoming_speed_limit(geom, ways, current_way, learned_signs=None, curre
           "current_mps": round(current_speed, 2) if current_speed else round(s_mps, 2),
           "current_mph": round(current_speed * 2.236936, 1) if current_speed else round(s_mps * 2.236936, 1),
           "source": "learned_sign",
+          "limit_source": sign.get("source") or "legacy_mpp_cache",
+          "position_uncertainty_m": sign.get("position_uncertainty_m"),
         })
 
     if candidates:
@@ -1342,6 +1430,75 @@ def match_confidence(match, speed, lookahead):
     + 0.15 * lookahead_score
   )
 
+
+
+def nap_match_shadow(raw, previous, lat, lon, bearing, speed,
+                     ways, now, source):
+  """Observe continuity decisions; never replace the production match."""
+  chosen = raw
+  held = False
+  reason = "raw_best"
+  challenger = False
+
+  if previous is not None:
+    age = now - previous["mono"]
+    challenger = raw["way"].id != previous["way_id"]
+
+    if not 0 <= age <= 2.5 or previous["source"] != source:
+      reason = "history_expired_or_source_changed"
+    elif not challenger:
+      reason = "same_road"
+    elif haversine_m(
+        lat, lon, previous["lat"], previous["lon"]
+    ) > max(15.0, speed * age * 2.0 + 8.0):
+      reason = "position_discontinuity"
+    else:
+      old_way = next(
+        (w for w in ways if w.id == previous["way_id"]),
+        None
+      )
+
+      if old_way is None:
+        reason = "previous_way_not_cached"
+      else:
+        old = match_way(lat, lon, bearing, speed, [old_way])
+
+        if old is None:
+          reason = "previous_way_out_of_range"
+        elif (
+          old["distance"] <= 7.0
+          and old["score"] - raw["score"] <= 2.5
+          and (speed <= 3.0 or old["heading_error"] <= 35.0)
+          and (speed <= 4.0 or old["direction"] == previous["direction"])
+        ):
+          chosen = old
+          held = True
+          reason = "continuity_would_hold"
+        else:
+          reason = "new_match_preferred"
+
+  state = {
+    "way_id": chosen["way"].id,
+    "direction": chosen["direction"],
+    "lat": lat,
+    "lon": lon,
+    "mono": now,
+    "source": source,
+  }
+
+  diag = {
+    "raw_way_id": raw["way"].id,
+    "shadow_way_id": chosen["way"].id,
+    "previous_way_id": previous["way_id"] if previous else None,
+    "challenger": challenger,
+    "would_hold": held,
+    "reason": reason,
+    "raw_distance_m": round(raw["distance"], 2),
+    "shadow_distance_m": round(chosen["distance"], 2),
+    "raw_heading_error_deg": round(raw["heading_error"], 2),
+    "shadow_heading_error_deg": round(chosen["heading_error"], 2),
+  }
+  return diag, state
 
 class NapMapD:
   def __init__(self):
@@ -1464,39 +1621,49 @@ class NapMapD:
       "source": self.map_source,
     }
 
-    if (
-      not self.sm.alive["gpsLocation"]
-      or not self.sm.valid["gpsLocation"]
-    ):
+    comma_fix = None
+    if self.sm.alive["gpsLocation"] and self.sm.valid["gpsLocation"]:
+      gps = self.sm["gpsLocation"]
+      comma_fix = {"point": [float(gps.longitude), float(gps.latitude)],
+                   "mono": self.sm.logMonoTime["gpsLocation"] / 1e9,
+                   "sample_mono": self.sm.logMonoTime["gpsLocation"] / 1e9,
+                   "speed": float(gps.speed), "bearing_deg": float(gps.bearingDeg),
+                   "accuracy_m": float(gps.horizontalAccuracy) or None, "source": "gpsLocation"}
+    fix, selection = select_position_fix(now_mono, comma_fix)
+    payload["gps_selection"] = selection
+    payload["gps_source"] = fix["source"] if fix is not None else None
+    if fix is None:
       payload["status"] = "waiting_for_gps"
       atomic_json(SNAPSHOT, payload)
       return
+    lon, lat = fix["point"]
+    speed = fix["speed"]
+    bearing = fix["bearing_deg"]
 
-    gps = self.sm["gpsLocation"]
+    # Persist fresh Tesla MPP changes using the selected unified GPS pose.
+    # Cached changes can anticipate the next approach; they are not camera signs.
+    if not hasattr(self,'mpp_transition_cache'):
+      self.mpp_transition_cache=MppTransitionCache()
+    try:
+      with open('/dev/shm/mpp_speed_limit') as stream:
+        file_age=time.time()-os.fstat(stream.fileno()).st_mtime
+        value=float(stream.read(65).strip())
+      self.learned_signs=self.mpp_transition_cache.observe(value,file_age,fix,now_mono,self.learned_signs)
+      if 0<=file_age<=2. and math.isfinite(value) and 0<value<=50:
+        self.can_limit_observation={'speed_mps':value,'source':'tesla_mpp_can','received_mono':now_mono,
+                                    'vehicle_point':[lon,lat],'physical_sign_location_verified':False}
+    except (OSError,ValueError):
+      self.mpp_transition_cache.last_value=None;self.mpp_transition_cache.last_seen=None
 
-    lat = float(gps.latitude)
-    lon = float(gps.longitude)
-    speed = float(gps.speed)
-    bearing = float(gps.bearingDeg)
-
-    # Continuously learn new physical speed limit signs from camera
-    if now_mono - self.last_learned_sign_check >= 1.0:
-      self.last_learned_sign_check = now_mono
-      try:
-        if os.path.exists("/dev/shm/mpp_speed_limit"):
-          with open("/dev/shm/mpp_speed_limit", "r") as f:
-            val = float(f.read().strip() or 0.0)
-            if val > 0.0:
-              last_val = getattr(self, "_last_learned_mpp_val", None)
-              if last_val is None or abs(val - last_val) > 0.5:
-                self._last_learned_mpp_val = val
-                self.learned_signs = record_learned_sign(lat, lon, val, self.learned_signs, heading_deg=bearing)
-      except Exception:
-        pass
+    payload['mpp_cache_status']={'records':len(self.learned_signs),'last_error':self.mpp_transition_cache.last_error,'anticipation_enabled_for_mpp_cache':True}
 
     payload["gps"] = {
       "latitude": lat,
       "longitude": lon,
+      "position_mono": fix["mono"],
+      "source": fix["source"],
+      "position_uncertainty_m": fix.get("accuracy_m"),
+      "gps_measurement_age_s": fix.get("gps_measurement_age_s"),
       "speed_mps": round(speed, 3),
       "bearing_deg": round(bearing, 2),
     }
@@ -1532,6 +1699,40 @@ class NapMapD:
       return
 
     way = match["way"]
+
+    # Shadow-only diagnostic: do not replace match, way or control geometry.
+    try:
+      shadow, shadow_state = nap_match_shadow(
+        match,
+        getattr(self, "_nap_shadow_previous", None),
+        lat, lon, bearing, speed, self.ways,
+        now_mono, fix["source"]
+      )
+      self._nap_shadow_previous = shadow_state
+
+      counts = getattr(self, "_nap_shadow_counts", None)
+      if counts is None:
+        counts = {
+          "evaluations": 0,
+          "challenger_samples": 0,
+          "would_hold_samples": 0,
+        }
+        self._nap_shadow_counts = counts
+
+      counts["evaluations"] += 1
+      counts["challenger_samples"] += int(shadow["challenger"])
+      counts["would_hold_samples"] += int(shadow["would_hold"])
+
+      payload["match_continuity_shadow"] = {
+        **shadow,
+        "counts": dict(counts),
+      }
+    except Exception as exc:
+      self._nap_shadow_previous = None
+      payload["match_continuity_shadow"] = {
+        "error_type": type(exc).__name__,
+      }
+
 
     route_points = []
 
@@ -1650,7 +1851,21 @@ class NapMapD:
       "route_point_count": len(route_points),
       "control_curve": control_curve,
       "control_curves": control_curves[:10],
-      "upcoming_speed_limit": find_upcoming_speed_limit(geom, self.ways, way, getattr(self, "learned_signs", None), current_bearing=bearing, current_lat=lat, current_lon=lon),
+      "can_limit_observation": getattr(self, "can_limit_observation", None),
+      "upcoming_speed_limit": (
+        find_upcoming_speed_limit(
+          geom, self.ways, way, getattr(self, "learned_signs", None),
+          current_bearing=bearing, current_lat=lat, current_lon=lon,
+          current_limit_mps=(
+            self.mpp_transition_cache.last_value
+            if self.mpp_transition_cache.last_seen is not None
+            and 0 <= now_mono - self.mpp_transition_cache.last_seen <= 2.0
+            else None
+          ),
+        )
+        if control_valid and (not path_ambiguous or route_guided)
+        else None
+      ),
       # Full spatial shape feeds the MPC; event percentiles remain UI only.
       "road_curvature_version": 1,
       "road_curvature_valid": not path_ambiguous or route_guided,
@@ -1684,6 +1899,13 @@ class NapMapD:
     })
 
     atomic_json(SNAPSHOT, payload)
+    # NAP_WORLD_V3_EXPORT_HOOK: optional DISPLAY-ONLY async export.
+    # This never changes map matching, lookahead, steering or map control data.
+    try:
+      from openpilot.selfdrive.nap.nap_world_geometry_export import enqueue_world_cache
+      enqueue_world_cache(self.cache)
+    except Exception:
+      pass  # Visualizer failure must not interrupt nap_mapd.
 
   def run(self):
     period = 1.0 / PUBLISH_HZ
