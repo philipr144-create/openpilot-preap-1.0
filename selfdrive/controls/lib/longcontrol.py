@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from cereal import car
 from opendbc.car.tesla.preap.accel_policy import limit_positive_output_rise
@@ -13,8 +14,9 @@ LongCtrlState = car.CarControl.Actuators.LongControlState
 # Acceleration-domain motor compensation, independent of personality.
 MAX_POSITIVE_TRACKING_TRIM = 0.60
 MAX_HILL_TRACKING_TRIM = 1.0
-PREAP_MEASURED_ACCEL_RC = .10
-PREAP_TRACKING_KP = .25
+PREAP_MEASURED_ACCEL_RC = .14
+PREAP_TRACKING_KP = .32
+PREAP_ERROR_DEADBAND = .025
 PREAP_RECOVERY_CONFIRM_SECONDS = .50
 PREAP_RECOVERY_SPEED_DEFICIT = .50
 PREAP_RECOVERY_MIN_SPEED = 8.0  # ~18 mph; includes 22–45 mph city cruise
@@ -66,6 +68,23 @@ def preap_overshoot_error(target, measured):
   exceed requested magnitude. Opposite-direction motion is damped as well.
   """
   return -float(np.copysign(max(0., abs(measured)-abs(target)), measured))
+
+
+def preap_tracking_error(target, measured, prev_target=None):
+  """Symmetric damped acceleration tracking error for steady/ramping targets.
+
+  During rapid positive feedforward steps, fall back to overshoot-only damping
+  so proportional gain never spikes ahead of drivetrain lag.
+  """
+  raw = float(target) - float(measured)
+  if abs(raw) <= PREAP_ERROR_DEADBAND:
+    err = 0.0
+  else:
+    err = math.copysign(abs(raw) - PREAP_ERROR_DEADBAND, raw)
+  if prev_target is not None and ((target > prev_target + 0.015 and err > 0.0)
+                                  or (target < prev_target - 0.015 and err < 0.0)):
+    return preap_overshoot_error(target, measured)
+  return err
 
 
 def update_preap_feedback(pid, error, speed, target, *, freeze_integrator=False, proportional_error=None, tracking_gain=None, positive_trim_limit=MAX_POSITIVE_TRACKING_TRIM):
@@ -140,6 +159,7 @@ class LongControl:
     self.stop_release = StopRelease()
     self.releasing_stop = False
     self.underresponse_seconds = 0.
+    self.opposing_error_seconds = 0.
 
   def reset(self):
     self.pid.reset()
@@ -149,6 +169,7 @@ class LongControl:
     self.stop_release.reset()
     self.releasing_stop = False
     self.underresponse_seconds = 0.
+    self.opposing_error_seconds = 0.
 
   def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
@@ -208,6 +229,7 @@ class LongControl:
       self.capture_accel = None
       self.releasing_stop = False
       self.underresponse_seconds = 0.
+      self.opposing_error_seconds = 0.
 
     elif self.long_control_state == LongCtrlState.starting:
       output_accel = self.CP.startAccel
@@ -228,26 +250,35 @@ class LongControl:
           self.capture_accel += DT_CTRL / (.25 + DT_CTRL) * (CS.aEgo - self.capture_accel)
         # Remove only surplus positive trim during actual target capture.
         # A grade requiring torque at steady speed retains its integral trim.
-        if (0. <= a_target <= .25 and self.pid.i > 0.
+        if (0. <= a_target <= .30 and self.pid.i > 0.
             and CS.vEgo >= cruise_capture_speed - .30
-            and CS.vEgo + .45 * max(0., self.capture_accel) >= cruise_capture_speed - .10
+            and CS.vEgo + .50 * max(0., self.capture_accel) >= cruise_capture_speed - .12
             and self.capture_accel > a_target + .04):
           self.pid.i = max(0., self.pid.i - .20 * DT_CTRL)
           freeze_capture = True
       else:
         self.capture_accel = None
 
+      if is_preap:
+        if self.feedback_accel is None:
+          self.feedback_accel = CS.aEgo
+        else:
+          self.feedback_accel += DT_CTRL / (PREAP_MEASURED_ACCEL_RC + DT_CTRL) * (CS.aEgo - self.feedback_accel)
+      filtered_error = (a_target - self.feedback_accel) if (is_preap and self.feedback_accel is not None) else error
+      if is_preap and abs(filtered_error) >= 0.06 and self.pid.i * filtered_error < 0.0:
+        self.opposing_error_seconds = min(0.5, self.opposing_error_seconds + DT_CTRL)
+      else:
+        self.opposing_error_seconds = 0.0
+
       # PREAP_OUTER_PID_ANTI_WINDUP_V2
-      # Rapidly unwind only when the requested acceleration also opposes
-      # the stored correction. Brief aEgo fluctuations during a steady
-      # request must not repeatedly erase the trim needed to track it.
-      # Normal PID integration still corrects all acceleration errors.
-      # Strong braking retains faster unwind; stopping retains its own ramp.
+      # Rapidly unwind when the requested acceleration opposes stored trim OR
+      # sustained filtered tracking error consistently opposes it (>= 0.25 s).
+      # Brief aEgo fluctuations during steady cruise never erase hill trim.
       if (
           self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
           and abs(error) >= 0.04
           and self.pid.i * error < 0.0
-          and self.pid.i * a_target < 0.0
+          and (self.pid.i * a_target < 0.0 or self.opposing_error_seconds >= 0.25 - 1e-9)
       ):
         unwind_rate = 0.60
 
@@ -267,24 +298,14 @@ class LongControl:
             self.pid.i + unwind_step,
           )
 
-      if is_preap:
-        # One measured-acceleration history for bounded overshoot damping.
-        # Only over-response is damped: do not amplify a new target while
-        # the physical actuator is still responding to the planned ramp.
-        if self.feedback_accel is None:
-          self.feedback_accel = CS.aEgo
-        else:
-          self.feedback_accel += DT_CTRL/(PREAP_MEASURED_ACCEL_RC+DT_CTRL)*(CS.aEgo-self.feedback_accel)
       feedback_i_before = self.pid.i
       stop_release_active = self.releasing_stop
       if is_preap:
         output_accel = update_preap_feedback(
           self.pid, error, CS.vEgo, a_target,
           positive_trim_limit=positive_trim_limit,
-          freeze_integrator=(freeze_capture or self.releasing_stop
-                             or (a_target > self.previous_feedforward+1e-8 and error > 0.
-                                 and not sustained_recovery)),
-          proportional_error=preap_overshoot_error(a_target, self.feedback_accel),
+          freeze_integrator=(freeze_capture or self.releasing_stop),
+          proportional_error=preap_tracking_error(a_target, self.feedback_accel, self.previous_feedforward),
           tracking_gain=(0. if self.releasing_stop else
                          PREAP_TRACKING_KP*float(np.interp(CS.vEgo,[3.,6.],[0.,1.]))))
       else:

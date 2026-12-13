@@ -236,6 +236,9 @@ class Controls:
              or long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise)
         and self.sm.all_checks(['carState', 'longitudinalPlan', 'modelV2', 'selfdriveState'])):
       cruise_capture_speed = CS.vCruise * CV.KPH_TO_MS
+      plan_speeds = getattr(long_plan, 'speeds', None)
+      if plan_speeds is not None and len(plan_speeds) > 0 and math.isfinite(plan_speeds[-1]) and plan_speeds[-1] > 1.0:
+        cruise_capture_speed = min(cruise_capture_speed, float(plan_speeds[-1]))
     hill_was_active = getattr(self, 'nap_hill_feedback_was_active', False)
     if not CC.longActive or not self.nap_hill_feedback_enabled:
       self.nap_hill_feedback_armed = False

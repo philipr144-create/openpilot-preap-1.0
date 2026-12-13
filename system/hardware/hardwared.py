@@ -207,10 +207,19 @@ def hardware_thread(end_event, hw_queue) -> None:
   uptime_onroad: float = params.get("UptimeOnroad", return_default=True)
   last_uptime_ts: float = time.monotonic()
 
+  # Give deviceState loop modest scheduling priority so background tasks
+  # cannot starve 2 Hz heartbeats into commIssueAvgFreq/softDisable.
+  try:
+    os.nice(-10)
+  except OSError:
+    pass
+
   HARDWARE.initialize_hardware()
   thermal_config = HARDWARE.get_thermal_config()
 
   fan_controller = FanController(int(1./DT_HW))
+  last_pub_ts = 0.0
+  cached_free_space = 100.0
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
@@ -238,10 +247,15 @@ def hardware_thread(end_event, hw_queue) -> None:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 
-    # Run at 2Hz, plus either edge of ignition
+    # Run at 2Hz monotonic cadence (immune to pandaStates conflation), plus ignition edges
     ign_edge = (started_ts is not None) != all(onroad_conditions.values())
-    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge:
+    now_pub = time.monotonic()
+    if (now_pub - last_pub_ts) < (DT_HW - 0.02) and not ign_edge:
       continue
+    last_pub_ts = now_pub
+
+    if count % 10 == 0:
+      cached_free_space = get_available_percent(default=100.0)
 
     msg = messaging.new_message('deviceState', valid=True)
     msg.deviceState = thermal_config.get_msg()
@@ -252,7 +266,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     except queue.Empty:
       pass
 
-    msg.deviceState.freeSpacePercent = get_available_percent(default=100.0)
+    msg.deviceState.freeSpacePercent = cached_free_space
     msg.deviceState.memoryUsagePercent = int(round(psutil.virtual_memory().percent))
     msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
     online_cpu_usage = [int(round(n)) for n in psutil.cpu_percent(percpu=True)]

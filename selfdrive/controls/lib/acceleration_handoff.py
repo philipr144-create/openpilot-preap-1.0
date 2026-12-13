@@ -19,7 +19,7 @@ def braking_priority(model, speed, request, mpc, has_lead, stop, force_decel,
     return 'LEAD_BRAKING'
   if request <= -1. or float(model.action.desiredAcceleration) <= -.75:
     return 'STRONG_BRAKING'
-  if ((request < 0. and speed >= effective_speed - .3)
+  if ((effective_speed < driver_speed - .3 and speed >= effective_speed - .3 and request < 0.)
       or (speed > driver_speed + .5 and mpc < 0.)
       or (type(corner_speed) in (int, float) and math.isfinite(corner_speed) and speed >= corner_speed)):
     return 'SPEED_CEILING'
@@ -43,7 +43,12 @@ def handoff_acceleration(request, previous, dt, personality, lower, upper, prior
   rise = ACCEL_RISE.get(p, .4) if rise_jerk is None else rise_jerk
   decel = DECEL_JERK.get(p, .6) if decel_jerk is None else decel_jerk
   if target < previous:
-    value = target if priority != 'ORDINARY' else max(target, previous - decel * dt)
+    if priority == 'ORDINARY':
+      value = max(target, previous - decel * dt)
+    elif priority == 'LEAD_SOFT':
+      value = max(target, previous - 3.0 * dt)
+    else:
+      value = target
   elif previous < 0.:
     release = REGEN_RELEASE_JERK.get(p, .8)
     zero_time = -previous / release
@@ -169,7 +174,9 @@ class MovingEngagement:
       return None
     p = personality_index(personality)
     decel = .50 if p == 1 else DECEL_JERK.get(p, .6)
-    return max(lower, min(upper, request, math.sqrt(2. * decel * gap)))
+    k_cap = {0: 0.72, 1: 0.58, 2: 0.48}.get(p, 0.58)
+    cap = min(k_cap * gap, math.sqrt(2. * decel * gap))
+    return max(lower, min(upper, request, cap))
 
 
 class UnifiedCruiseSmoother:
@@ -186,7 +193,8 @@ class UnifiedCruiseSmoother:
     self.filtered_accel = None
 
   def update(self, request, previous, dt, personality, speed, cruise, accel,
-             lower, upper, priority='ORDINARY', capture=True, grade_support=0.):
+             lower, upper, priority='ORDINARY', capture=True, grade_support=0.,
+             handoff_priority=None):
     if (not all(math.isfinite(v) for v in (request, previous, dt, speed, cruise, accel, lower, upper))
         or not 0 < dt <= .1 or lower > upper):
       self.reset()
@@ -202,8 +210,9 @@ class UnifiedCruiseSmoother:
       # Anticipate the speed gained during delay and the remaining ordinary
       # acceleration release: gap = delay*a_measured + a_command²/(2*j).
       # Capture shapes the REQUEST, never an after-the-fact output ceiling.
-      gap = max(0., cruise - speed - .45 * max(0., self.filtered_accel))
-      capture_cap = math.sqrt(2. * decel * gap)
+      gap = max(0., cruise - speed - .50 * max(0., self.filtered_accel))
+      k_cap = {0: 0.72, 1: 0.58, 2: 0.48}.get(p, 0.58)
+      capture_cap = min(k_cap * gap, math.sqrt(2. * decel * gap))
       if request > 0.:
         # The planner's bounded, permitted hill-load request is distinct from
         # ordinary catch-up acceleration. Capturing the whole request at zero
@@ -216,8 +225,9 @@ class UnifiedCruiseSmoother:
       if speed > cruise + .5:
         request = min(request, 0.)
         priority = 'SPEED_CEILING'
+    eff_priority = priority if handoff_priority is None else handoff_priority
     return handoff_acceleration(
-      request, previous, dt, personality, lower, upper, priority,
+      request, previous, dt, personality, lower, upper, eff_priority,
       rise_jerk=rise, decel_jerk=decel)
 
 
