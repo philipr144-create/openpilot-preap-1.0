@@ -23,6 +23,31 @@ def rear_offtrack_curvature_limit(wheelbase: float, max_offtrack_m: float) -> fl
   return (2.0 * max_offtrack_m) / (max_offtrack_m * max_offtrack_m + wheelbase * wheelbase)
 
 
+def right_road_edge_clearance(model) -> float | None:
+  """Minimum near-path Euclidean distance (m) from centerline to right road edge."""
+  try:
+    road_edges = getattr(model, "roadEdges", None)
+    pos = getattr(model, "position", None)
+    if road_edges is None or pos is None or len(road_edges) < 2:
+      return None
+    px, py = list(pos.x), list(pos.y)
+    rx, ry = list(road_edges[1].x), list(road_edges[1].y)
+    if len(px) < 3 or len(px) != len(py) or len(rx) < 3 or len(rx) != len(ry):
+      return None
+    if not all(math.isfinite(v) for v in (*px[:15], *py[:15], *rx[:20], *ry[:20])):
+      return None
+    min_dist = None
+    for i in range(min(15, len(px))):
+      if px[i] < 0.0 or px[i] > 6.5:
+        continue
+      d_i = min(math.hypot(px[i] - rx[j], py[i] - ry[j]) for j in range(min(20, len(rx))))
+      if min_dist is None or d_i < min_dist:
+        min_dist = d_i
+    return min_dist
+  except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+    return None
+
+
 class LowSpeedTurnGeometry:
   """Shapes turn-in rollout and rear-track swept-path curvature for low-speed turns.
 
@@ -69,10 +94,24 @@ class LowSpeedTurnGeometry:
     parking_allowance = 0.012 * _clamp((1.5 - v_ego) / 1.5, 0.0, 1.0) if (v_ego < 1.5 and self.turn_yaw >= math.radians(35.0)) else 0.0
     return base_limit + max(tight_allowance, parking_allowance)
 
+  HALF_WIDTH_M = 0.98
+  RIGHT_EDGE_SAFETY_BUFFER_M = 0.20
+
   def _entry_ceiling(self, turn_sign: int, v_ego: float) -> tuple[float, float]:
     apex_limit = self._max_apex_curvature(turn_sign, v_ego)
     if not self.from_stop:
-      # Rolling turns should not be held down below the rear-track swept-path ceiling.
+      if turn_sign > 0 and v_ego >= 1.5 and self.turn_yaw < math.radians(24.0):
+        # Rolling right turns can cut early across tight curb returns before the
+        # rear axle reaches the corner. Shape initial cut-in smoothly by speed/yaw
+        # while keeping left rolling turns unrestricted.
+        yaw_prog = _smoothstep(math.radians(6.0), math.radians(22.0), self.turn_yaw)
+        dist_prog = _smoothstep(0.6, 3.6, self.turn_dist)
+        progress = max(yaw_prog, dist_prog)
+        speed_scale = _clamp((v_ego - 3.0) / 6.0, 0.0, 1.0)
+        start_curv = 0.036 - 0.016 * speed_scale
+        ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
+        return min(ceiling, apex_limit), progress
+      # Rolling left turns should not be held down below the rear-track swept-path ceiling.
       return apex_limit, 1.0
     yaw_progress = _smoothstep(math.radians(8.0), math.radians(20.0), self.turn_yaw)
     if turn_sign < 0:
@@ -101,6 +140,7 @@ class LowSpeedTurnGeometry:
     city_turn_path: bool = False,
     dt: float = DT_CTRL,
     enabled: bool = True,
+    model=None,
   ) -> float:
     if not all(math.isfinite(x) for x in (desired_curvature, v_ego, actual_curvature, steering_angle_deg, dt)) or dt <= 0.0:
       self.reset(0.0)
@@ -208,6 +248,15 @@ class LowSpeedTurnGeometry:
     ceiling, progress = self._entry_ceiling(self.turn_sign, speed)
     mag = min(abs(raw), ceiling)
     mag += self.entry_release * (abs(raw) - mag)
+
+    # Active right-turn rear-wheel curb clearance guard when model roadEdges are available.
+    if self.turn_sign > 0 and model is not None:
+      edge_dist = right_road_edge_clearance(model)
+      envelope = self.HALF_WIDTH_M + self.RIGHT_EDGE_SAFETY_BUFFER_M
+      if edge_dist is not None and edge_dist < envelope + self.RIGHT_MAX_OFFTRACK_M:
+        avail_offtrack = max(0.08, edge_dist - envelope)
+        edge_limit = max(0.020, rear_offtrack_curvature_limit(self.wheelbase, avail_offtrack))
+        mag = min(mag, edge_limit)
 
     # Match NAP_TURN_RATE_IN (0.80 rad/m/s) on rolling turns; only smooth initial
     # stop-bar rollout (0.55 -> 0.85 rad/m/s) to prevent sudden stop-line snaps.

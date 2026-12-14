@@ -218,5 +218,47 @@ class TurnIntegrationTests(unittest.TestCase):
     self.assertLessEqual(req, 0.40)
 
 
+  def test_rolling_right_turn_entry_rollout_and_curb_clearance(self):
+    shaper = LowSpeedTurnGeometry(wheelbase=2.96)
+    xs = [float(i) for i in range(10)]
+    ys = [0.0 for _ in range(10)]
+    tight_curb_model = N(
+      position=N(x=xs, y=ys),
+      roadEdges=[
+        N(x=xs, y=[-3.0] * 10),
+        N(x=xs, y=[1.45] * 10),
+      ],
+    )
+    # Initial rolling right turn samples are rollout-shaped below full 0.145 request and capped by tight right edge
+    outs = []
+    for _ in range(25):
+      outs.append(shaper.update(
+        0.145, v_ego=5.0, actual_curvature=0.0, steering_angle_deg=0.0,
+        left_blinker=False, right_blinker=True, lat_active=True,
+        steering_pressed=False, city_turn_path=True, model=tight_curb_model, dt=0.01, enabled=True,
+      ))
+    self.assertLess(outs[0], 0.08)
+    # 1.45 - (0.98 + 0.20) = 0.27m avail offtrack -> limit ~0.0613 m^-1
+    self.assertLessEqual(max(outs), 0.065)
+
+    # Unwinding is always unmodified
+    unw = shaper.update(
+      0.02, v_ego=5.0, actual_curvature=0.05, steering_angle_deg=40.0,
+      left_blinker=False, right_blinker=True, lat_active=True,
+      steering_pressed=False, city_turn_path=True, model=tight_curb_model, dt=0.01, enabled=True,
+    )
+    self.assertEqual(unw, 0.02)
+
+    # Left turn is never capped by the right road edge
+    shaper_left = LowSpeedTurnGeometry(wheelbase=2.96)
+    for _ in range(120):
+      left_out = shaper_left.update(
+        -0.090, v_ego=5.0, actual_curvature=-0.06, steering_angle_deg=-90.0,
+        left_blinker=True, right_blinker=False, lat_active=True,
+        steering_pressed=False, city_turn_path=True, model=tight_curb_model, dt=0.01, enabled=True,
+      )
+    self.assertLessEqual(left_out, -0.088)
+
+
 if __name__ == '__main__':
   unittest.main(verbosity=2)

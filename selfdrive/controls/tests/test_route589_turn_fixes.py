@@ -198,6 +198,47 @@ class Route589RefreshTests(unittest.TestCase):
       self.assertEqual(out, 0.0)
 
 
+  def test_rolling_turn_recognizes_far_corner_with_gentle_slowing_and_minor_rebound(self):
+    intent = CityTurnIntent()
+    self.assertFalse(intent.spatial_preview_enabled)
+    # Corner starts ~18m out (t=3.5s..4.5s) where 0.5..3.0s near path has only small curve,
+    # then sweeps strongly right within 25m (k >= 0.008).
+    far_corner_model = N(
+      frameId=10,
+      position=N(
+        t=[0.0, 1.0, 2.0, 3.0, 3.8, 4.5],
+        x=[0.0, 5.0, 10.0, 15.0, 19.0, 22.0],
+        y=[0.0, 0.0, 0.05, 0.25, 1.4, 3.6],
+      ),
+      orientation=N(z=[0.0, 0.0, 0.01, 0.05, 0.35, 0.78]),
+      action=N(desiredCurvature=0.002),
+    )
+    t = 100.0
+    # Approach starts at 16 mph (7.15 m/s), coasts down gently by 0.50 m/s with a minor 0.35 m/s rebound
+    speeds = [7.15] * 25 + [6.90] * 10 + [6.60] * 10 + [6.95] * 10 + [6.55] * 15
+    activated = False
+    for v in speeds:
+      t += 0.05
+      far_corner_model.frameId += 1
+      if intent.update(far_corner_model, 2, v, True, t, actual_curvature=0.0):
+        activated = True
+    self.assertTrue(activated)
+
+  def test_directional_entry_evidence_accepts_curved_rolling_approach(self):
+    # First 1.2s is nearly straight, then sharp right corner develops across 1.5..3.0s
+    m = N(
+      frameId=1,
+      position=N(
+        t=[0.0, 0.6, 1.2, 1.8, 2.4, 3.0],
+        x=[0.0, 3.0, 6.0, 8.8, 10.8, 11.8],
+        y=[0.0, 0.01, 0.03, 0.55, 1.6, 3.2],
+      ),
+      orientation=N(z=[0.0, 0.002, 0.01, 0.14, 0.42, 0.85]),
+      action=N(desiredCurvature=0.0),
+    )
+    self.assertTrue(ManualTurnCommit.directional_entry_evidence(m, 1, 5.0))
+
+
 import math  # used in test_pre_expiry_refresh_keeps_creeping_turn_alive_past_5s
 
 

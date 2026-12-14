@@ -511,7 +511,7 @@ class ManualTurnCommit:
         and offset >= minimum_offset
         and minimum_heading <= heading <= math.radians(120)
         and raw_direction_ok
-        and all(sign * (yaw[j] - yaw[0]) >= -0.05 for j in indices)
+        and all(sign * (yaw[j] - yaw[0]) >= -0.09 for j in indices)
       )
       return credible, heading, sign * raw
     except (AttributeError, TypeError, ValueError, OverflowError):
@@ -710,7 +710,7 @@ class ManualTurnCommit:
         )
       )
 
-      if not (developing_turn and near_heading):
+      if not (developing_turn and (near_heading or (max_offset >= 1.2 and heading >= math.radians(12)))):
         return False
 
       # Normal case: instantaneous model already agrees with blinker.
@@ -1144,7 +1144,7 @@ class CityTurnIntent:
   ROLLING_APPROACH_SECONDS = 1.5
   ROLLING_APPROACH_SPEED_DROP = 0.5
   ROLLING_APPROACH_HOLD_SECONDS = 2.5
-  ROLLING_APPROACH_REBOUND = 0.25
+  ROLLING_APPROACH_REBOUND = 0.60
   ROLLING_APPROACH_TOTAL_DROP = 1.0
   QUEUE_ENTER_SPEED = 5.0 * CV.MPH_TO_MS
   QUEUE_EXIT_SPEED = 6.0 * CV.MPH_TO_MS
@@ -1284,12 +1284,14 @@ class CityTurnIntent:
       require_raw_direction=False,
       continuing=self.started is not None,
     )
-    if (self.spatial_preview_enabled and evidence is not None and not evidence[0]
+    preview_used = False
+    if (evidence is not None and not evidence[0]
         and speed <= self.ROLLING_INTENT_START_SPEED):
       from openpilot.selfdrive.controls.lib.turn_coordination import spatial_preview
       preview = spatial_preview(model, sign)
       if preview is not None:
         evidence = preview
+        preview_used = True
     if evidence is None:
       self.suspend('MODEL_GEOMETRY_UNAVAILABLE')
       return False
@@ -1390,8 +1392,11 @@ class CityTurnIntent:
         self.peak_blinker_speed = speed if self.peak_blinker_speed is None else max(self.peak_blinker_speed, speed)
       total_drop = None if self.peak_blinker_speed is None else self.peak_blinker_speed - speed
       speed_drop = max(v for _, v in older) - speed if older else None
-      if ((speed_drop is not None and speed_drop >= self.ROLLING_APPROACH_SPEED_DROP)
-          or (total_drop is not None and total_drop >= self.ROLLING_APPROACH_TOTAL_DROP)) and not rebound:
+      low_speed_approach = speed <= 18.0 * CV.MPH_TO_MS
+      req_drop = 0.30 if low_speed_approach else self.ROLLING_APPROACH_SPEED_DROP
+      req_total = 0.45 if low_speed_approach else self.ROLLING_APPROACH_TOTAL_DROP
+      if ((speed_drop is not None and speed_drop >= req_drop)
+          or (total_drop is not None and total_drop >= req_total)) and not rebound:
         self.last_slowing, self.last_slowing_speed = now, speed
       slowing_age = None if self.last_slowing is None else now-self.last_slowing
       approach_held = (slowing_age is not None and 0 <= slowing_age <= self.ROLLING_APPROACH_HOLD_SECONDS
@@ -1493,7 +1498,7 @@ class CityTurnIntent:
         self.started is not None
         or ManualTurnCommit.directional_entry_evidence(model, sign, speed)
         or self.obvious_future_corner(model, sign)
-        or self.spatial_preview_enabled and credible and raw >= 0
+        or (self.spatial_preview_enabled or preview_used) and credible and raw >= -0.002
       )
       self.last_gates['path_entry'] = bool(entry_ok)
       self.turn_locked = bool(credible and raw >= 0 and entry_ok

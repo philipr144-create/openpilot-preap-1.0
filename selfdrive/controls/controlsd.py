@@ -15,7 +15,7 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.lane_position_coordinator import LanePositionCoordinator, turn_maneuver_active
-from openpilot.selfdrive.controls.lib.navigation_turn_commit import NavigationTurnCommit
+from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit, NavigationTurnCommit
 from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
 from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
 from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking, read_enabled as read_turn_tracking
@@ -135,6 +135,7 @@ class Controls:
     self.dynamic_turn_tracking = DynamicTurnTracking()
     self.dynamic_turn_tracking_enabled = False
     self.nap_turn_rate_assist_active = False
+    self._midturn_dip_ticks = 0
     self.lane_centering_enabled = False
     self.lane_centering_strength = 1
     self.lane_centering_offset = 0
@@ -303,7 +304,7 @@ class Controls:
     city_turn_path = manual_city_intent or getattr(self.navigation_turn_commit, 'active', False)
     # City turns must follow their model/commit path through the normal safety
     # limits, without an extra entrance-radius expansion or steering delay.
-    wide_turns_enabled = getattr(self, 'wide_low_speed_turns_enabled', False) and not city_turn_path
+    wide_turns_enabled = getattr(self, 'wide_low_speed_turns_enabled', False) and not city_turn_path and not getattr(self, 'nap_turn_rate_assist_active', False)
     if wide_turns_enabled:
       turn_scale = low_speed_turn_scale(
         CS.vEgo,
@@ -472,6 +473,7 @@ class Controls:
       lat_active=CC.latActive,
       steering_pressed=CS.steeringPressed or getattr(CS, "steeringDisengage", False),
       city_turn_path=city_turn_path,
+      model=model_v2,
       dt=DT_CTRL,
       enabled=self.CP.carFingerprint == "TESLA_MODEL_S_PREAP",
     )
@@ -630,6 +632,21 @@ class Controls:
       k_max = min(k_pos, k_accel)
       if math.isfinite(k_min) and math.isfinite(k_max) and k_min < k_max:
         new_desired_curvature = max(k_min, min(k_max, new_desired_curvature))
+
+    # Bounded 0.10 s mid-turn dip hysteresis prevents brief model chatter from
+    # unwinding steering mid-corner and tripping the blinker stalk cancel cam.
+    if (CC.latActive
+        and nap_turn_speed_mph < 25.0
+        and (one_blinker or city_turn_path or self.nap_turn_rate_assist_active)
+        and abs(self.desired_curvature) >= 0.012
+        and new_desired_curvature * self.desired_curvature > 0.0
+        and abs(new_desired_curvature) < abs(self.desired_curvature) - 0.003
+        and not ManualTurnCommit.turn_exit_evidence(model_v2, new_desired_curvature)):
+      self._midturn_dip_ticks += 1
+      if self._midturn_dip_ticks <= 10:
+        new_desired_curvature = self.desired_curvature
+    else:
+      self._midturn_dip_ticks = 0
 
     self.desired_curvature, curvature_limited = clip_curvature(
       CS.vEgo,
