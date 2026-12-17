@@ -579,6 +579,7 @@ class LongitudinalPlanner:
     self._params = Params()
     self.nap_follow_dist = self._params.get("NAPFollowDistance", return_default=True) if self._is_preap else None
     self.nap_adaptive_accel = self._params.get_bool("NAPAdaptiveAccel") if self._is_preap else False
+    self.nap_moving_engagement = self._params.get_bool("NAPMovingEngagement") if self._is_preap else False
     self.nap_navigation_maneuvers = self._params.get_bool("NAPNavigationManeuvers") if self._is_preap else False
     self.nap_map_driving_assist = self._params.get_bool("NAPMapDrivingAssist") if self._is_preap else False
     self.nap_turn_propulsion_assist = self._params.get_bool("NAPTurnPropulsionAssist") if self._is_preap else False
@@ -859,6 +860,7 @@ class LongitudinalPlanner:
     if self._is_preap and self._frame % 20 == 0:
       self.nap_follow_dist = self._params.get("NAPFollowDistance", return_default=True)
       self.nap_adaptive_accel = self._params.get_bool("NAPAdaptiveAccel")
+      self.nap_moving_engagement = self._params.get_bool("NAPMovingEngagement")
       self.nap_navigation_maneuvers = self._params.get_bool("NAPNavigationManeuvers")
       self.nap_map_driving_assist = self._params.get_bool("NAPMapDrivingAssist")
       self.nap_turn_propulsion_assist = self._params.get_bool("NAPTurnPropulsionAssist")
@@ -1286,6 +1288,8 @@ class LongitudinalPlanner:
               or sm['carState'].gasPressed or sm['carState'].brakePressed
               or getattr(sm['carState'], 'brake', 0.0) > 0.0)
     if (self._is_preap and self.nap_adaptive_accel
+        and not reset_state and not sm['carState'].gasPressed
+        and not getattr(sm['carState'], 'brakePressed', False)
         and not sm['selfdriveState'].experimentalMode and not effective_allow_throttle
         and not contradictory_coast):
       # The extra coast preference remains unchanged for genuine braking,
@@ -1542,7 +1546,7 @@ class LongitudinalPlanner:
           personality=personality, priority=self.handoff_reason,
           capture=effective_allow_throttle and not has_lead and not self.output_should_stop
                   and not normal_stop_active and not force_slow_decel and not corner_braking)
-        if moving_entry is not None:
+        if self.nap_moving_engagement and moving_entry is not None:
           previous = moving_entry
         handoff_priority = self.handoff_reason
         if (has_lead and self.handoff_reason in ('LEAD_BRAKING', 'STRONG_BRAKING')

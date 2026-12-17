@@ -251,6 +251,13 @@ class NAPLayout(Widget):
       "Braking requests retain priority. Uses the shared smooth recovery. Changes apply during a trip.",
     )
 
+    self._add_toggle(
+      "NAPMovingEngagement",
+      "Immediate Moving Engagement",
+      "Seed initial positive acceleration immediately when engaging while moving instead of ramping up smoothly "
+      "from neutral. Keep off for gentler engagement transitions. Changes apply during a trip.",
+    )
+
     self._lead_closing_assist_toggle = toggle_item(
       "Lead Closing Rate Assist",
       "Anticipates lead vehicle deceleration by applying early regenerative braking when closing fast (closing speed >= 4 mph), reducing latency before stopping.",
@@ -657,6 +664,7 @@ class NAPLayout(Widget):
         self._params.put(key, default)
     self._params.put_bool("NAPCityTurnCoordination", False)
     self._params.put_bool("NAPDynamicTurnTracking", False)
+    self._params.put_bool("NAPMovingEngagement", False)
     # Force Pre-AP is locked on in the panel but DEFAULTS keeps it off
     # for non-UI consumers. Re-apply the lock after the wholesale loop
     # so reset doesn't silently flip the invariant.

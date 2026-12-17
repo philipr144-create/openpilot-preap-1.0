@@ -232,5 +232,116 @@ class TestCurveComfortAndPitchV21(unittest.TestCase):
     self.assertGreater(held, 19.0)
 
 
+class TestV2GatingFixes(unittest.TestCase):
+  def _make_planner(self, moving_engagement: bool):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    import time
+    import numpy as np
+    from cereal import car, log
+    from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
+
+    stack = ExitStack()
+    self.addCleanup(stack.close)
+    for name in ("Params", "LongitudinalMpc", "read_snapshot", "get_accel_from_plan"):
+      stack.enter_context(patch.object(lp, name))
+    lp.Params.return_value.get_bool.side_effect = (
+      lambda k: k == "NAPAdaptiveAccel" or (k == "NAPMovingEngagement" and moving_engagement)
+    )
+    lp.Params.return_value.get.return_value = 4
+    mpc = lp.LongitudinalMpc.return_value
+    mpc.v_solution = np.full(len(lp.T_IDXS_MPC), 15.)
+    mpc.a_solution = np.zeros(len(lp.T_IDXS_MPC))
+    mpc.j_solution = np.zeros(len(lp.T_IDXS_MPC) - 1)
+    mpc.crash_cnt = 0
+    lp.read_snapshot.return_value = None
+    lp.get_accel_from_plan.return_value = (0.0, False)
+    cp = N(brand="tesla", carFingerprint="TESLA_MODEL_S_PREAP", openpilotLongitudinalControl=True,
+           pcmCruise=False, steerRatio=15., wheelbase=2.96, longitudinalActuatorDelay=.4, vEgoStopping=.1)
+    p = lp.LongitudinalPlanner(cp)
+    p.map_stop = N(consumed={}, update=lambda *a, **kw: (None, False))
+
+    class SM(dict):
+      def __init__(self, **kw):
+        super().__init__(**kw)
+        now_ns = int(time.monotonic() * 1e9)
+        self.logMonoTime = {k: now_ns for k in kw}
+        self.seen = {k: True for k in kw}
+      def all_checks(self, service_list=None):
+        return True
+
+    cs = car.CarState.new_message()
+    cs.vEgo = 15.
+    cs.vCruise = 90.
+    cs.aEgo = 0.
+    cc = car.CarControl.new_message()
+    ctrl = log.ControlsState.new_message()
+    ctrl.longControlState = lp.LongCtrlState.pid
+    lp_data = log.LiveParametersData.new_message()
+    rs = log.RadarState.new_message()
+    ss = log.SelfdriveState.new_message()
+    ss.enabled = True
+    ss.personality = 1
+    mv2 = log.ModelDataV2.new_message()
+    mv2.frameId = 1
+    mv2.velocity.t = [0., 1., 3., 6., 10.]
+    mv2.velocity.x = [15., 15., 15., 15., 15.]
+    mv2.meta.disengagePredictions.gasPressProbs = [0.0, 0.9]
+    mv2.action.desiredAcceleration = -0.5
+
+    sm = SM(carState=cs, carControl=cc, controlsState=ctrl, liveParameters=lp_data,
+            radarState=rs, selfdriveState=ss, modelV2=mv2)
+    return lp, p, sm
+
+  def test_coast_cap_skipped_during_gas_override_and_active_when_engaged(self):
+    lp, p, sm = self._make_planner(moving_engagement=False)
+    sm["carState"].gasPressed = True
+    # Flip gasPressProbs across 0.4 while gas is pressed: coast_cap must NOT fire un-slewed
+    sm["modelV2"].meta.disengagePredictions.gasPressProbs = [0.0, 0.1]
+    p.update(sm)
+    self.assertGreaterEqual(p.output_a_target, -0.05)
+
+    # Disengaged (longControlState.off) with gasPressed=False: coast_cap must NOT fire
+    sm["carState"].gasPressed = False
+    sm["controlsState"].longControlState = lp.LongCtrlState.off
+    p.update(sm)
+    self.assertGreaterEqual(p.output_a_target, -0.05)
+
+    # Actively engaged with throttle disallowed: coast_cap engages smoothly via UnifiedCruiseSmoother
+    sm["controlsState"].longControlState = lp.LongCtrlState.pid
+    sm["carControl"].longActive = True
+    outs = []
+    for _ in range(10):
+      p.update(sm)
+      outs.append(p.output_a_target)
+    self.assertLess(outs[-1], -0.1)
+    # Bounded step slew (< 1.5 m/s^3 * 0.05s = 0.075 per step)
+    for a, b in zip(outs, outs[1:]):
+      self.assertLessEqual(abs(b - a), 0.08)
+
+  def test_moving_engagement_gated_by_nap_moving_engagement(self):
+    # Default OFF: smooth ramp from 0
+    lp, p_off, sm = self._make_planner(moving_engagement=False)
+    lp.get_accel_from_plan.return_value = (0.96, False)
+    sm["carState"].vEgo = 10.5
+    sm["modelV2"].action.desiredAcceleration = 0.85
+    p_off.update(sm)  # disengaged frame
+    sm["carState"].pedalLongActive = True
+    sm["carControl"].longActive = True
+    p_off.update(sm)
+    self.assertLess(p_off.output_a_target, 0.10)
+
+    # Opt-in ON: immediate MovingEngagement seed
+    lp, p_on, sm_on = self._make_planner(moving_engagement=True)
+    lp.get_accel_from_plan.return_value = (0.96, False)
+    sm_on["carState"].vEgo = 10.5
+    sm_on["modelV2"].action.desiredAcceleration = 0.85
+    p_on.update(sm_on)
+    sm_on["carState"].pedalLongActive = True
+    sm_on["carControl"].longActive = True
+    p_on.update(sm_on)
+    self.assertGreater(p_on.output_a_target, 0.50)
+
+
 if __name__ == "__main__":
   unittest.main()
