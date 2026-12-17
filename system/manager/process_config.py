@@ -7,7 +7,11 @@ from openpilot.common.params import Params
 from openpilot.system.hardware import PC, TICI
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
-from server.nap_sentry import enabled as sentry_enabled
+try:
+  from server.nap_sentry import enabled as sentry_enabled
+except ImportError:
+  def sentry_enabled(*args, **kwargs) -> bool:
+    return False
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 

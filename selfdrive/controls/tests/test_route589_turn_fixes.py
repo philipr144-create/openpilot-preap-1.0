@@ -149,38 +149,45 @@ class Route589RefreshTests(unittest.TestCase):
   def test_modelstate_turn_desire_refresh_passes_turn_pulse_only(self):
     m = object.__new__(ModelState)
     m.prev_desire = np.zeros(8, dtype=np.float32)
-    tensor = Mock()
-    tensor.realize.return_value = tensor
-    m.update_imgs = Mock(return_value=[tensor] * 4)
-    m.img_queues = dict(img=tensor, big_img=tensor)
-    m.full_frames = dict(img=tensor, big_img=tensor)
-    m.transforms = dict(img=tensor, big_img=tensor)
-    m.vision_run = Mock()
-    m.vision_run.return_value.contiguous.return_value.realize.return_value.uop.base.buffer.numpy.return_value = np.zeros(1)
-    m.vision_output_slices = {}
-    m.slice_outputs = Mock(return_value={})
-    m.parser = Mock()
-    m.parser.parse_vision_outputs.return_value = dict(hidden_state=np.zeros(1))
-    m.full_input_queues = Mock()
-    m.full_input_queues.get.side_effect = lambda k: {k: np.zeros(8 if k == 'desire_pulse' else 1)}
-    m.numpy_inputs = dict(desire_pulse=np.zeros(8), features_buffer=np.zeros(1), traffic_convention=np.zeros(2))
-    m.policy_inputs = {}
-    m.policy_run = Mock(side_effect=PolicyReached)
+    m.vision_input_names = ('img', 'big_img')
+    m.frame_copy_size = 4
+    m.frames = np.zeros((2, 4), dtype=np.uint8)
+    m.npy = {
+      'tfm': np.zeros((2, 3, 3), dtype=np.float32),
+      'desire': np.zeros(8, dtype=np.float32),
+      'traffic_convention': np.zeros(2, dtype=np.float32),
+      'action_t': np.zeros(2, dtype=np.float32),
+    }
+    m.copy_inputs = Mock()
+    m.warp_inputs = {}
+    m.run_warp = Mock(return_value=Mock())
+    m.input_queues = {}
+    m.outputs = {}
+    m.chestnut = False
+    m.run_model = Mock(side_effect=PolicyReached)
 
+    bufs = {'img': np.zeros(4, dtype=np.uint8), 'big_img': np.zeros(4, dtype=np.uint8)}
+    tfms = {'img': np.eye(3, dtype=np.float32), 'big_img': np.eye(3, dtype=np.float32)}
     vec = np.zeros(8, dtype=np.float32)
     vec[1] = 1.0
     # Frame 1: initial pulse
     with self.assertRaises(PolicyReached):
-      m.run({}, {}, dict(desire_pulse=vec, turn_desire_refresh=False, traffic_convention=np.zeros(2)), False)
-    self.assertEqual(m.full_input_queues.enqueue.call_args.args[0]['desire_pulse'][1], 1.0)
+      m.run(bufs, tfms, dict(desire_pulse=vec.copy(), turn_desire_refresh=False,
+                             traffic_convention=np.zeros(2, dtype=np.float32),
+                             action_t=np.zeros(2, dtype=np.float32)))
+    self.assertEqual(m.npy['desire'][1], 1.0)
     # Frame 2: held without refresh -> 0
     with self.assertRaises(PolicyReached):
-      m.run({}, {}, dict(desire_pulse=vec, turn_desire_refresh=False, traffic_convention=np.zeros(2)), False)
-    self.assertEqual(m.full_input_queues.enqueue.call_args.args[0]['desire_pulse'][1], 0.0)
+      m.run(bufs, tfms, dict(desire_pulse=vec.copy(), turn_desire_refresh=False,
+                             traffic_convention=np.zeros(2, dtype=np.float32),
+                             action_t=np.zeros(2, dtype=np.float32)))
+    self.assertEqual(m.npy['desire'][1], 0.0)
     # Frame 3: held with refresh -> 1 again for turn index only
     with self.assertRaises(PolicyReached):
-      m.run({}, {}, dict(desire_pulse=vec, turn_desire_refresh=True, traffic_convention=np.zeros(2)), False)
-    self.assertEqual(m.full_input_queues.enqueue.call_args.args[0]['desire_pulse'][1], 1.0)
+      m.run(bufs, tfms, dict(desire_pulse=vec.copy(), turn_desire_refresh=True,
+                             traffic_convention=np.zeros(2, dtype=np.float32),
+                             action_t=np.zeros(2, dtype=np.float32)))
+    self.assertEqual(m.npy['desire'][1], 1.0)
 
   def test_blinker_only_straight_never_adds_steering_seed(self):
     c = ManualTurnCommit()

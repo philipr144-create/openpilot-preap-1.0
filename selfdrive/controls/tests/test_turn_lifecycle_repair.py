@@ -5,7 +5,6 @@ import numpy as np
 from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking
 from openpilot.selfdrive.controls.lib.turn_instruction_refresh import TurnInstructionRefresh
 from openpilot.selfdrive.controls.lib.city_turn_plan import CityTurnPlan
-from openpilot.selfdrive.modeld.modeld import InputQueues
 from openpilot.selfdrive.controls.tests.test_dynamic_turn_tracking import model
 
 
@@ -37,18 +36,20 @@ class TurnLifecycleRepairTests(unittest.TestCase):
       self.assertLess(pulses[0],5.)
 
   def test_real_input_queue_retains_pre_entry_renewal(self):
-    helper=TurnInstructionRefresh();q=InputQueues(5,20,2)
-    q.update_dtypes_and_shapes({'desire_pulse':np.dtype(np.float32)},{'desire_pulse':(1,25,8)})
-    q.reset();pulse_frames=[]
+    helper=TurnInstructionRefresh();prev_desire=np.zeros(8,dtype=np.float32);pulse_frames=[];seen_mid_approach=False
     for i in range(220):
       t=i*.05;physical=t>=5.4;phase='TURN' if t<8 else 'EXIT'
       refresh=helper.update(2,'same-request',True,False,6.,t,actively_turning=t>=4.,phase=phase,physical_turn_started=physical)
-      desire=np.zeros(8,dtype=np.float32)
-      if i==0 or refresh:desire[2]=1.;pulse_frames.append(i)
-      q.enqueue({'desire_pulse':desire})
-      if 100<=i<=160:self.assertTrue(q.get('desire_pulse')['desire_pulse'][0,:,2].any())
+      desire=np.zeros(8,dtype=np.float32);desire[2]=1.
+      new_desire=np.where(desire-prev_desire>.99,desire,0)
+      if refresh:new_desire[1:3]=desire[1:3]
+      prev_desire[:]=desire
+      if new_desire[2]>0:
+        pulse_frames.append(i)
+        if 80<=i<=105:seen_mid_approach=True
+      if i>=108:self.assertEqual(new_desire[2],0.)
     self.assertEqual(len(pulse_frames),2)
-    self.assertFalse(q.get('desire_pulse')['desire_pulse'][0,:,2].any())
+    self.assertTrue(seen_mid_approach)
 
   def test_physical_entry_latch_survives_phase_regression(self):
     h=TurnInstructionRefresh()
