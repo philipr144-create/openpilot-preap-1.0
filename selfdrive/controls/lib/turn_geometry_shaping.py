@@ -309,10 +309,12 @@ class LowSpeedTurnGeometry:
     """Return a yaw- and speed-weighted entry steering rate during rolling turn-in."""
     if not self.active or self.turn_sign == 0 or self.from_stop or not math.isfinite(v_ego) or v_ego < 5.2:
       return None
-    prog = max(
-      _smoothstep(math.radians(5.0), math.radians(22.0), self.turn_yaw),
+    yaw_prog = _smoothstep(math.radians(5.0), math.radians(22.0), self.turn_yaw)
+    dist_prog = min(
+      _smoothstep(math.radians(2.0), math.radians(8.0), self.turn_yaw),
       _smoothstep(3.0, 11.0, self.turn_dist),
     )
+    prog = max(yaw_prog, dist_prog)
     r0 = 0.18 - 0.12 * _smoothstep(5.2, 6.2, float(v_ego))
     return r0 + prog * max(0.0, float(rate_in_end) - r0)
 

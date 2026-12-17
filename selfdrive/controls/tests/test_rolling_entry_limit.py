@@ -171,6 +171,15 @@ class RollingLimitTest(unittest.TestCase):
                   steering_pressed=False, city_turn_path=True, dt=0.01)
     self.assertIsNone(stop_g.rolling_entry_rate(6.0))
 
+    # Pre-intersection lane taper (>11 m at low curvature, <2 deg yaw) must not exhaust entry rate
+    approach_g = LowSpeedTurnGeometry()
+    for _ in range(200):  # ~14 m at 7 m/s with steering held nearly straight
+      approach_g.update(0.010, v_ego=7.0, actual_curvature=0.0, steering_angle_deg=0.0,
+                        left_blinker=False, right_blinker=True, lat_active=True,
+                        steering_pressed=False, city_turn_path=True, dt=0.01)
+    self.assertGreater(approach_g.turn_dist, 11.0)
+    self.assertAlmostEqual(approach_g.rolling_entry_rate(7.0, 0.32), 0.06, places=4)
+
   def test_noisy_road_edge_dip_never_jerks_and_release_ramps_smoothly(self):
     g = self.ctl.low_speed_turn_geometry
     xs = [float(i) for i in range(10)]
