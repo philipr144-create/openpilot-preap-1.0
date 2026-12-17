@@ -116,3 +116,19 @@ class RollingLimitTest(unittest.TestCase):
       self.assertIsNotNone(self.ctl.low_speed_turn_geometry.rolling_entry_limit)
       self.step(1,**gate)
       self.assertIsNone(self.ctl.low_speed_turn_geometry.rolling_entry_limit)
+
+  def test_unsignaled_city_reversal_after_stop_rollout_clears_started_stopped(self):
+    g = self.ctl.low_speed_turn_geometry
+    g.update(-0.012, v_ego=0.0, actual_curvature=0.0, steering_angle_deg=0.0,
+             left_blinker=True, right_blinker=False, lat_active=True,
+             steering_pressed=False, city_turn_path=True, dt=0.01, enabled=True)
+    self.assertTrue(g.started_stopped)
+    for _ in range(170):
+      g.update(-0.012, v_ego=5.0, actual_curvature=-0.012, steering_angle_deg=0.0,
+               left_blinker=False, right_blinker=False, lat_active=True,
+               steering_pressed=False, city_turn_path=True, dt=0.01, enabled=True)
+    self.assertFalse(g.from_stop)
+    g.update(0.12, v_ego=5.0, actual_curvature=0.01, steering_angle_deg=0.0,
+             left_blinker=False, right_blinker=False, lat_active=True,
+             steering_pressed=False, city_turn_path=True, dt=0.01, enabled=True)
+    self.assertFalse(g.started_stopped)

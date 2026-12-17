@@ -215,6 +215,8 @@ class LowSpeedTurnGeometry:
         self.turn_dist = 0.0
         self.turn_yaw = 0.0
         self.entry_release = 0.0
+        if not self.from_stop:
+          self.started_stopped = False
       self.turn_sign = inferred_sign
       self.active = True
     elif self.active:

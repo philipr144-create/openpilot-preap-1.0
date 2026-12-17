@@ -18,6 +18,7 @@ from openpilot.selfdrive.controls.lib.lane_position_coordinator import LanePosit
 from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit, NavigationTurnCommit
 from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
 from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
+from openpilot.selfdrive.controls.lib.rolling_entry_shadow import RollingEntryShadow
 from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking, read_enabled as read_turn_tracking
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -132,6 +133,7 @@ class Controls:
     # NAP_NAVIGATION_TURN_COMMIT_V1
     self.navigation_turn_commit = NavigationTurnCommit()
     self.low_speed_turn_geometry = LowSpeedTurnGeometry(wheelbase=getattr(self.CP, "wheelbase", 2.96))
+    self.rolling_entry_shadow = RollingEntryShadow()
     self.dynamic_turn_tracking = DynamicTurnTracking()
     self.dynamic_turn_tracking_enabled = False
     self.nap_turn_rate_assist_active = False
@@ -678,6 +680,27 @@ class Controls:
       if not math.isfinite(attr):
         cloudlog.error(f"actuators.{p} not finite {actuators.to_dict()}")
         setattr(actuators, p, 0.0)
+
+    # Strictly read-only shadow telemetry for experimental rolling-entry analysis.
+    try:
+      shadow = self.rolling_entry_shadow.update(
+        model_v2,
+        v_ego=CS.vEgo,
+        actual_curvature=self.curvature,
+        requested_curvature=new_desired_curvature,
+        clipped_curvature=self.desired_curvature,
+        rolling_entry_limit=self.low_speed_turn_geometry.rolling_entry_limit,
+        started_stopped=self.low_speed_turn_geometry.started_stopped,
+        city_turn_path=city_turn_path,
+        one_blinker=one_blinker,
+        steering_pressed=CS.steeringPressed or getattr(CS, "steeringDisengage", False),
+        lat_active=CC.latActive,
+        enabled=self.CP.carFingerprint == "TESLA_MODEL_S_PREAP",
+      )
+      if shadow is not None and (shadow['rolling_limit_clamped'] or self.sm.frame % 50 == 0):
+        cloudlog.info("NAP_ROLLING_ENTRY_SHADOW %s", json.dumps(shadow, allow_nan=False))
+    except Exception:
+      pass
 
     return CC, lac_log
 
