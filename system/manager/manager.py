@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import datetime
 import os
+import platform
 import signal
 import sys
 import time
@@ -93,9 +94,12 @@ def manager_init() -> None:
                        dirty=build_metadata.openpilot.is_dirty,
                        device=HARDWARE.get_device_type())
 
-  # preimport all processes
-  for p in managed_processes.values():
-    p.prepare()
+  # preimport all processes on platforms that fork (on Darwin, spawn ignores preimports and GUI libs must not init pre-fork)
+  blocked = {x for x in os.getenv("BLOCK", "").split(",") if len(x) > 0}
+  if platform.system() != "Darwin":
+    for k, p in managed_processes.items():
+      if k not in blocked:
+        p.prepare()
 
 
 def manager_cleanup() -> None:

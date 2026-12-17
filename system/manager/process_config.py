@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import operator
 import platform
@@ -9,7 +10,9 @@ from openpilot.system.manager.process import PythonProcess, NativeProcess, Daemo
 
 try:
   from server.nap_sentry import enabled as sentry_enabled
+  SERVER_AVAILABLE = True
 except ImportError:
+  SERVER_AVAILABLE = importlib.util.find_spec("server") is not None
   def sentry_enabled(*args, **kwargs) -> bool:
     return False
 
@@ -130,11 +133,11 @@ procs = [
   PythonProcess("uploader", "system.loggerd.uploader", always_run),
   PythonProcess("statsd", "system.statsd", always_run),
   PythonProcess("feedbackd", "selfdrive.ui.feedback.feedbackd", only_onroad),
-  PythonProcess("server_v21", "server.server_v21", always_run, restart_if_crash=True),
-  PythonProcess("nap_tailscaled", "server.tailscaled_daemon", always_run, restart_if_crash=True),
-  PythonProcess("nap_sentry_monitor", "server.sentry_worker", sentry_monitor),
-  PythonProcess("nap_sentry_encoder", "server.sentry_encoder", sentry_stream),
-  PythonProcess("nap_sentry_webrtc", "server.nap_sentry", sentry_only),
+  PythonProcess("server_v21", "server.server_v21", always_run, enabled=SERVER_AVAILABLE, restart_if_crash=True),
+  PythonProcess("nap_tailscaled", "server.tailscaled_daemon", always_run, enabled=SERVER_AVAILABLE, restart_if_crash=True),
+  PythonProcess("nap_sentry_monitor", "server.sentry_worker", sentry_monitor, enabled=SERVER_AVAILABLE),
+  PythonProcess("nap_sentry_encoder", "server.sentry_encoder", sentry_stream, enabled=SERVER_AVAILABLE),
+  PythonProcess("nap_sentry_webrtc", "server.nap_sentry", sentry_only, enabled=SERVER_AVAILABLE),
   # debug procs
   NativeProcess("bridge", "cereal/messaging", ["./bridge"], notcar),
   PythonProcess("webrtcd", "system.webrtc.webrtcd", notcar),

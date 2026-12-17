@@ -608,6 +608,8 @@ class LongitudinalPlanner:
     self.nap_grade_diagnostics = GradeDiagnostics()
     self.phantom_brake_counter = 0
     self.output_should_stop = False
+    self.handoff_request = 0.0
+    self.handoff_reason = 'OFF'
 
     # NAP Experimental longitudinal arbitration.
     #

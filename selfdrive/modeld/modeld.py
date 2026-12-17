@@ -113,6 +113,8 @@ class ModelState:
     self.chestnut = chestnut
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
+    self.cam_w, self.cam_h = cam_w, cam_h
+    self.stride, self.uv_offset = stride, stride * y_height
     self.frame_copy_size = stride * (y_height + uv_height)
     self.pack_inputs()
     with open(MODELS_DIR / f'{"big_" if chestnut else ""}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl', 'rb') as f:
@@ -152,8 +154,21 @@ class ModelState:
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
     for i, key in enumerate(self.vision_input_names):
       buf = bufs[key]
-      raw = buf if isinstance(buf, np.ndarray) else np.frombuffer(buf.data, dtype=np.uint8, count=self.frame_copy_size)
-      np.copyto(self.frames[i], raw)
+      if isinstance(buf, np.ndarray):
+        np.copyto(self.frames[i], buf)
+      elif buf.stride == self.stride and buf.uv_offset == self.uv_offset and len(buf.data) >= self.frame_copy_size:
+        raw = np.frombuffer(buf.data, dtype=np.uint8, count=self.frame_copy_size)
+        np.copyto(self.frames[i], raw)
+      else:
+        dst = self.frames[i]
+        src = np.frombuffer(buf.data, dtype=np.uint8)
+        y_dst = dst[:self.cam_h * self.stride].reshape(self.cam_h, self.stride)
+        y_src = src[:self.cam_h * buf.stride].reshape(self.cam_h, buf.stride)
+        y_dst[:, :self.cam_w] = y_src[:, :self.cam_w]
+        uv_h = self.cam_h // 2
+        uv_dst = dst[self.uv_offset:self.uv_offset + uv_h * self.stride].reshape(uv_h, self.stride)
+        uv_src = src[buf.uv_offset:buf.uv_offset + uv_h * buf.stride].reshape(uv_h, buf.stride)
+        uv_dst[:, :self.cam_w] = uv_src[:, :self.cam_w]
       self.npy['tfm'][i] = transforms[key]
 
     # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
