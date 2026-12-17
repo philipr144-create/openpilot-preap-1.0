@@ -98,3 +98,103 @@ def select_entry(origin, speeds, forecast, previous, dt, direction, limits, corr
     if response is not None and len(response) == count and all(math.isfinite(k) for k in response) and clears(response):
       return tuple(commands)
   return None
+
+
+def _rolling_profiles(forecast, speeds, direction):
+  """Transfer yaw from the early rise to the late rise, in travelled distance."""
+  k = [direction * value for value in forecast]
+  if min(k) < 0:
+    return
+  # Resampled, constant-curvature intervals differ by floating-point noise.
+  # Stop before the first real unwind, even if another peak follows.
+  first_fall = next((i for i,(a,b) in enumerate(zip(k,k[1:])) if a > b + 1e-12), len(k)-1)
+  peak = max(k[:first_fall+1])
+  end = next(i for i,x in enumerate(k) if x >= peak - 1e-12)
+  if peak <= 0 or end < 3:
+    return
+  # Zero weight at straight, peak and throughout the unwind. A common dt
+  # cancels in the distance-weighted centroid and the yaw integral.
+  weight = [v * (1. - v/peak) for v in k[:end]]
+  total = sum(speeds[:end])
+  if total <= 0:
+    return
+  distance = 0.
+  stations = []
+  for v in speeds[:end]:
+    stations.append((distance + .5*v) / total)
+    distance += v
+  mass = sum(v*w for v, w in zip(speeds, weight))
+  if mass <= 0:
+    return
+  center = sum(s*v*w for s,v,w in zip(stations, speeds, weight)) / mass
+  for gain in (.125, .25, .375, .5, .625, .75, .875, 1.):
+    rise = [a + gain*w*(s-center) for a,w,s in zip(k, weight, stations)]
+    if min(rise) < 0 or max(rise) > peak or any(a > b + 1e-12 for a,b in zip(rise, rise[1:]+[k[end]])):
+      continue
+    yield tuple(direction*a for a in rise) + tuple(forecast[end:])
+
+
+def select_rolling_entry(origin, speeds, forecast, previous, dt, direction, limits, corridor,
+                         receiving_lane, receiving_start, body, *, geometry_verified,
+                         predict_response, rolling, city, overriding):
+  """Offline only. None means no verified proposal. No steering interface.
+
+  Use surveyed polygons in the rear-axle frame and a response model initialized
+  to the recorded state. Both the nominal and responding vehicle must fit.
+  """
+  if (rolling is not True or city is not True or overriding is not False
+      or geometry_verified is not True or not callable(predict_response)
+      or type(direction) is not int or direction not in (-1, 1)):
+    return None
+  try:
+    count = len(forecast)
+    if (not 3 <= count <= 999 or len(speeds) != count or len(corridor) != count
+        or type(receiving_start) is not int or not 0 <= receiving_start < count
+        or len(origin) != 3 or not all(math.isfinite(x) for x in (*origin, previous, *forecast))
+        or not all(1.5 <= v < 22*.44704 for v in speeds)
+        or not all(math.isfinite(x) and x > 0 for x in
+                   (dt, limits.curvature, limits.curvature_rate, limits.lateral_accel))):
+      return None
+  except (AttributeError, TypeError, ValueError, OverflowError):
+    return None
+
+  def assess(commands):
+    last = previous
+    for v,k in zip(speeds,commands):
+      if (not math.isfinite(k) or k*direction < 0 or abs(k) > limits.curvature
+          or abs(k-last) > limits.curvature_rate*dt or v*v*abs(k) > limits.lateral_accel):
+        return 'unavailable'
+      last = k
+    poses = integrate(origin, speeds, commands, dt)
+    result = assess_turn(poses, corridor, receiving_lane, body, geometry_verified=True)
+    if result.status != 'clear':
+      return result.status
+    exit_cells = [receiving_lane]*(count-receiving_start)
+    return assess_turn(poses[receiving_start:], exit_cells, receiving_lane, body,
+                       geometry_verified=True).status
+
+  def check(commands):
+    nominal = assess(commands)
+    if nominal not in ('clear', 'footprint_crosses_boundary'):
+      return None
+    try:
+      response = predict_response(commands)
+      if response is None or len(response) != count:
+        return None
+      actual = assess(response)
+    except (AttributeError, ArithmeticError, TypeError, ValueError):
+      return None
+    if actual not in ('clear', 'footprint_crosses_boundary'):
+      return None
+    return nominal == actual == 'clear'
+
+  original = tuple(forecast)
+  clear = check(original)
+  if clear is None:
+    return None
+  if clear:
+    return original
+  for proposal in _rolling_profiles(original, speeds, direction):
+    if check(proposal):
+      return proposal
+  return None
