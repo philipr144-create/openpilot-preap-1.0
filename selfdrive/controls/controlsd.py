@@ -648,6 +648,9 @@ class Controls:
     else:
       self._midturn_dip_ticks = 0
 
+    # Respect an active rolling-entry cap even when tracking or the dip hold
+    # requests tighter steering. All ordinary downstream limits still apply.
+    new_desired_curvature = self.low_speed_turn_geometry.constrain_rolling_entry(new_desired_curvature)
     self.desired_curvature, curvature_limited = clip_curvature(
       CS.vEgo,
       self.desired_curvature,

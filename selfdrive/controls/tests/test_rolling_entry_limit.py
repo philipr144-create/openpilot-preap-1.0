@@ -1,0 +1,118 @@
+"""Run the existing geometry, tracking and dip-hold statements without CAN or a manager."""
+import ast
+import math
+from pathlib import Path
+from types import SimpleNamespace as N
+import unittest
+
+from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking
+from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
+from openpilot.selfdrive.controls.tests.test_dynamic_turn_tracking import model, plan
+
+
+def pipeline():
+  source = Path(__file__).resolve().parents[1] / 'controlsd.py'
+  tree = ast.parse(source.read_text())
+  body = next(node.body for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+              and any(isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                      and ast.unparse(n.value.func) == 'clip_curvature' for n in node.body))
+  start = next(i for i,n in enumerate(body) if 'self.low_speed_turn_geometry.update(' in ast.unparse(n))
+  end = next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and isinstance(n.value,ast.Call)
+             and ast.unparse(n.value.func) == 'clip_curvature')
+  constants = [n for n in tree.body if isinstance(n,ast.Assign)
+               and ast.unparse(n.targets[0]).startswith('NAP_TURN_RATE_')]
+  snippet = ast.Module(body=constants+body[start:end], type_ignores=[])
+  return compile(snippet, str(source), 'exec')
+
+
+class RollingLimitTest(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.code = pipeline()
+
+  def setUp(self):
+    self.ctl = N(low_speed_turn_geometry=LowSpeedTurnGeometry(), dynamic_turn_tracking=DynamicTurnTracking(),
+                 dynamic_turn_tracking_enabled=True, curvature=.01, desired_curvature=0.,
+                 nap_turn_rate_assist_active=False, _midturn_dip_ticks=0,
+                 CP=N(carFingerprint='TESLA_MODEL_S_PREAP'))
+    self.ctl.sm = type('SM',(),dict(frame=1,all_checks=lambda *_:True,
+                                  __getitem__=lambda *_:N(calStatus=1)))()
+
+  def step(self,i,k=.12, *,city=True,pressed=False,speed=5.,gap=1.30,exit_seen=False):
+    from openpilot.common.constants import CV
+    m=model(k,.2,i+1)
+    m.roadEdges=[m.laneLines[1],N(x=m.position.x,y=[gap]*41)]
+    cs=N(vEgo=speed,steeringAngleDeg=-20.,leftBlinker=k<0,rightBlinker=k>0,steeringPressed=pressed,
+         canValid=True,steerFaultTemporary=False,steerFaultPermanent=False,brakePressed=False,
+         leftBlindspot=False,rightBlindspot=False)
+    env=dict(self=self.ctl,CS=cs,CC=N(latActive=True),CV=CV,model_v2=m,city_turn_path=city,
+             decision=None,new_desired_curvature=k,DT_CTRL=.01,lp=N(valid=True,roll=0.,angleOffsetDeg=0.),
+             time=N(monotonic=lambda:i*.01),log=N(LiveCalibrationData=N(Status=N(calibrated=1))),
+             paired_turn_plan=lambda *_:plan(i*.01,i+1,1 if k<0 else 2),
+             one_blinker=True,manual_city_intent=False,math=math,
+             ManualTurnCommit=N(turn_exit_evidence=lambda *_:exit_seen))
+    self.ctl.VM=N(calc_curvature=lambda angle,*_: angle/35.)
+    exec(self.code,env)
+    return env['tracking_base'],env['new_desired_curvature']
+
+  def test_tracking_cannot_add_back_curb_limit(self):
+    for i in range(35):
+      base,final=self.step(i)
+    self.assertGreater(self.ctl.dynamic_turn_tracking.extra_accel,0.)
+    self.assertLess(base,.03)
+    self.assertEqual(final,base)
+
+  def test_hold_cannot_restore_tighter_request_than_rolling_limit(self):
+    self.ctl.desired_curvature=.06
+    base,final=self.step(0)
+    self.assertEqual(self.ctl._midturn_dip_ticks,1)
+    self.assertEqual(final,base)
+
+  def test_clear_turn_keeps_tracking(self):
+    for i in range(20):
+      base,final=self.step(i,.015,gap=3.)
+    self.assertGreater(final,base)
+
+  def test_driver_override_resets_limit(self):
+    self.step(0)
+    base,final=self.step(1,.06,pressed=True)
+    self.assertEqual((base,final),(.06,.06))
+
+  def test_unwind_and_smaller_correction_pass_through(self):
+    for i in range(35):
+      self.step(i)
+    self.ctl.curvature=.06
+    self.ctl.dynamic_turn_tracking.reset('test')
+    base,final=self.step(35,.012,exit_seen=True)
+    self.assertEqual(base,.012)
+    self.assertLess(final,base)
+
+  def test_left_and_right_limits_only_reduce_same_direction(self):
+    for sign in (-1,1):
+      self.setUp()
+      self.ctl.curvature=sign*.01
+      base,final=self.step(0,.12*sign)
+      g=self.ctl.low_speed_turn_geometry
+      self.assertTrue(0 < sign*final <= sign*base)
+      self.assertEqual(g.constrain_rolling_entry(base*2),base)
+      for target in (base*.7,-base*2,0.):
+        self.assertEqual(g.constrain_rolling_entry(target),target)
+      self.step(1,.12*sign,city=False)
+      self.assertIsNone(g.rolling_entry_limit)
+
+  def test_stop_origin_exempt_after_eight_metres(self):
+    self.step(0,.012,speed=0.)
+    for i in range(1,170):
+      self.step(i,.012)
+    self.step(170,.12)
+    g=self.ctl.low_speed_turn_geometry
+    self.assertFalse(g.from_stop)
+    self.assertTrue(g.started_stopped)
+    self.assertIsNone(g.rolling_entry_limit)
+
+  def test_cancel_and_high_speed_clear_the_bound(self):
+    for gate in (dict(city=False),dict(pressed=True),dict(speed=12.)):
+      self.step(0)
+      self.assertIsNotNone(self.ctl.low_speed_turn_geometry.rolling_entry_limit)
+      self.step(1,**gate)
+      self.assertIsNone(self.ctl.low_speed_turn_geometry.rolling_entry_limit)

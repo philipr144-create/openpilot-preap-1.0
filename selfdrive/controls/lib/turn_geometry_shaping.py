@@ -78,6 +78,8 @@ class LowSpeedTurnGeometry:
     self.active = False
     self.turn_sign = 0
     self.from_stop = False
+    self.started_stopped = False
+    self.rolling_entry_limit = None
     self.rollout_dist = 0.0
     self.turn_dist = 0.0
     self.turn_yaw = 0.0
@@ -142,6 +144,8 @@ class LowSpeedTurnGeometry:
     enabled: bool = True,
     model=None,
   ) -> float:
+    # This bound is valid for exactly this update, including all early returns.
+    self.rolling_entry_limit = None
     if not all(math.isfinite(x) for x in (desired_curvature, v_ego, actual_curvature, steering_angle_deg, dt)) or dt <= 0.0:
       self.reset(0.0)
       return float(desired_curvature) if math.isfinite(desired_curvature) else 0.0
@@ -188,6 +192,7 @@ class LowSpeedTurnGeometry:
     ):
       if not self.from_stop or self.rollout_dist < 0.3:
         self.from_stop = True
+        self.started_stopped = True
         self.rollout_dist = 0.0
       if not self.active:
         self.turn_dist = 0.0
@@ -201,6 +206,7 @@ class LowSpeedTurnGeometry:
         self.entry_release = 0.0
         if not self.from_stop:
           self.rollout_dist = 0.0
+          self.started_stopped = False
       self.turn_sign = signal_sign
       self.active = True
     elif city_turn_path and abs(raw) >= self.ACTIVE_CURVATURE:
@@ -266,5 +272,16 @@ class LowSpeedTurnGeometry:
       mag = min(mag, prev_mag + entry_rate * dt)
 
     shaped = self.turn_sign * mag
+    if (city_turn_path and signal_sign == self.turn_sign and not self.started_stopped
+        and speed >= 1.5 and self.turn_yaw < self.ENTRY_RELEASE_END_YAW
+        and 0.0 < mag < abs(raw)):
+      self.rolling_entry_limit = shaped
     self.prev_curvature = shaped
     return shaped
+
+  def constrain_rolling_entry(self, request: float) -> float:
+    """Keep tracking and dip hold from undoing a same-cycle geometry reduction."""
+    limit = self.rolling_entry_limit
+    if limit is not None and limit * request > 0.0 and abs(request) > abs(limit):
+      return limit
+    return request
