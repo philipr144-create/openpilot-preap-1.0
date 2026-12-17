@@ -80,6 +80,7 @@ class LowSpeedTurnGeometry:
     self.from_stop = False
     self.started_stopped = False
     self.rolling_entry_limit = None
+    self._was_clamped = False
     self.rollout_dist = 0.0
     self.turn_dist = 0.0
     self.turn_yaw = 0.0
@@ -268,41 +269,43 @@ class LowSpeedTurnGeometry:
     mag = min(abs(raw), ceiling)
     mag += self.entry_release * (abs(raw) - mag)
 
-    # Active right-turn rear-wheel curb clearance guard when model roadEdges are available.
-    if self.turn_sign > 0 and model is not None:
+    # Active right-turn rear-wheel curb clearance guard during initial entry when
+    # model roadEdges are available and laterally confident.
+    if (
+      self.turn_sign > 0
+      and model is not None
+      and self.turn_yaw < math.radians(24.0)
+      and self.turn_dist < 5.0
+    ):
       edge_dist = right_road_edge_clearance(model)
+      edge_stds = getattr(model, "roadEdgeStds", None)
+      std_ok = (
+        edge_stds is None
+        or len(edge_stds) < 2
+        or not math.isfinite(edge_stds[1])
+        or float(edge_stds[1]) <= 1.25
+      )
       envelope = self.HALF_WIDTH_M + self.RIGHT_EDGE_SAFETY_BUFFER_M
-      if edge_dist is not None and edge_dist < envelope + self.RIGHT_MAX_OFFTRACK_M:
+      if std_ok and edge_dist is not None and edge_dist < envelope + self.RIGHT_MAX_OFFTRACK_M:
         avail_offtrack = max(0.08, edge_dist - envelope)
         edge_limit = max(0.020, rear_offtrack_curvature_limit(self.wheelbase, avail_offtrack))
         mag = min(mag, edge_limit)
-      elif (
-        not self.started_stopped
-        and speed >= 5.5
-        and self.turn_yaw < math.radians(16.0)
-        and edge_dist is not None
-        and edge_dist < 2.35
-      ):
-        edge_stds = getattr(model, "roadEdgeStds", None)
-        std_ok = (edge_stds is None or len(edge_stds) < 2
-                  or not math.isfinite(edge_stds[1]) or float(edge_stds[1]) <= 2.0)
-        if std_ok:
-          edge_tight = _clamp((2.35 - edge_dist) / 0.70, 0.0, 1.0)
-          speed_weight = _clamp((speed - 5.5) / 3.0, 0.0, 1.0)
-          entry_prog = max(
-            _smoothstep(math.radians(4.0), math.radians(16.0), self.turn_yaw),
-            _smoothstep(4.0, 8.0, self.turn_dist),
-          )
-          curb_start = 0.010 - 0.004 * edge_tight * speed_weight
-          early_curb_limit = curb_start + entry_prog * max(0.0, ceiling - curb_start)
-          mag = min(mag, early_curb_limit)
 
-    # Match NAP_TURN_RATE_IN (0.80 rad/m/s) on rolling turns; only smooth initial
-    # stop-bar rollout (0.55 -> 0.85 rad/m/s) to prevent sudden stop-line snaps.
-    if self.turn_dist < 2.5:
+    geometry_clamped = mag < abs(raw) - 1e-6
+    prev_mag = abs(self.prev_curvature) if prev_same_sign else 0.0
+
+    # Never let a geometry reduction yank an already-established steering angle backward.
+    if prev_same_sign and mag < prev_mag:
+      mag = max(mag, prev_mag - 0.20 * dt)
+
+    # Smooth initial rollout and any catch-up release after a geometry restriction.
+    if self.turn_dist < 2.5 and not self._was_clamped:
       entry_rate = (0.55 + 0.30 * progress) if self.from_stop else 0.80
-      prev_mag = abs(self.prev_curvature) if prev_same_sign else 0.0
       mag = min(mag, prev_mag + entry_rate * dt)
+    elif self._was_clamped or geometry_clamped:
+      mag = min(mag, prev_mag + 0.25 * dt)
+
+    self._was_clamped = geometry_clamped or (self._was_clamped and mag < abs(raw) - 1e-5)
 
     shaped = self.turn_sign * mag
     if (city_turn_path and signal_sign == self.turn_sign and not self.started_stopped

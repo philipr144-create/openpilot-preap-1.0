@@ -148,17 +148,34 @@ class RollingLimitTest(unittest.TestCase):
       base, _ = self.step(i, -0.045, speed=6.5, gap=3.0)
     self.assertAlmostEqual(base, -0.045, places=4)
 
-  def test_rolling_right_curb_proximity_vs_open_shoulder(self):
-    # Tight right road edge (~2.0 m) at 8.4 m/s caps early premature turn-in
-    self.ctl.curvature = 0.004
-    for i in range(3):
-      base_tight, final_tight = self.step(i, 0.012, speed=8.4, gap=2.0)
-    self.assertLess(base_tight, 0.010)
-    self.assertEqual(final_tight, base_tight)
+  def test_noisy_road_edge_dip_never_jerks_and_release_ramps_smoothly(self):
+    g = self.ctl.low_speed_turn_geometry
+    xs = [float(i) for i in range(10)]
+    ys = [0.0 for _ in range(10)]
+    clear_model = N(position=N(x=xs, y=ys), roadEdges=[N(x=xs, y=[-3.0]*10), N(x=xs, y=[3.0]*10)], roadEdgeStds=[0.8, 0.8])
+    dip_model = N(position=N(x=xs, y=ys), roadEdges=[N(x=xs, y=[-3.0]*10), N(x=xs, y=[1.20]*10)], roadEdgeStds=[0.8, 1.45])
 
-    # Open right shoulder (3.5 m) leaves moderate 0.012 request unobstructed
-    self.setUp()
-    self.ctl.curvature = 0.004
-    for i in range(3):
-      base_open, _ = self.step(i, 0.012, speed=8.4, gap=3.5)
-    self.assertAlmostEqual(base_open, 0.012, places=6)
+    # Build up to 0.037 m^-1 cleanly over 30 ticks, then feed a noisy mid-turn roadEdge dip
+    curv = 0.0
+    for _ in range(30):
+      curv = g.update(0.037, v_ego=6.0, actual_curvature=curv, steering_angle_deg=-curv*900.0,
+                      left_blinker=False, right_blinker=True, lat_active=True,
+                      steering_pressed=False, city_turn_path=True, model=clear_model, dt=0.01)
+    after_dip = g.update(0.040, v_ego=6.0, actual_curvature=curv, steering_angle_deg=-curv*900.0,
+                         left_blinker=False, right_blinker=True, lat_active=True,
+                         steering_pressed=False, city_turn_path=True, model=dip_model, dt=0.01)
+    # High-std dip must not collapse curvature below prev_curvature
+    self.assertGreaterEqual(after_dip, curv)
+
+    # Even a confident tight curb clamp releases smoothly (<= 0.25 * dt per tick) once cleared
+    g2 = LowSpeedTurnGeometry()
+    tight_model = N(position=N(x=xs, y=ys), roadEdges=[N(x=xs, y=[-3.0]*10), N(x=xs, y=[1.30]*10)], roadEdgeStds=[0.6, 0.7])
+    c = 0.0
+    for _ in range(15):
+      c = g2.update(0.060, v_ego=5.5, actual_curvature=c, steering_angle_deg=-c*900.0,
+                    left_blinker=False, right_blinker=True, lat_active=True,
+                    steering_pressed=False, city_turn_path=True, model=tight_model, dt=0.01)
+    released = g2.update(0.060, v_ego=5.5, actual_curvature=c, steering_angle_deg=-c*900.0,
+                         left_blinker=False, right_blinker=True, lat_active=True,
+                         steering_pressed=False, city_turn_path=True, model=clear_model, dt=0.01)
+    self.assertLessEqual(released - c, 0.25 * 0.01 + 1e-6)

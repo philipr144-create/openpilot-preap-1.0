@@ -76,9 +76,9 @@ NAP_TURN_RATE_RELEASE_MPH = 22.0
 NAP_TURN_RATE_TRIGGER_CURVATURE = 0.020
 NAP_TURN_RATE_RELEASE_CURVATURE = 0.008
 
-# curvature / second
-NAP_TURN_RATE_IN = 0.80
-NAP_TURN_RATE_OUT = 1.20
+# curvature / second (smoothly rolls across 10 ms ticks above physical EPAS capability)
+NAP_TURN_RATE_IN = 0.25
+NAP_TURN_RATE_OUT = 0.40
 
 
 def low_speed_turn_scale(v_ego: float, desired_curvature: float,
