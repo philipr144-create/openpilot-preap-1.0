@@ -47,6 +47,28 @@ class TestNAPTurnRate(unittest.TestCase):
     self.assertLess(out, 0.089)
 
 
+  def test_rolling_phase_buildup_below_stock_rate(self):
+    # At 7 m/s, stock rate is 5/49 = 0.102/s; phase-gated rolling entry can
+    # gently ramp below stock rate only when allow_below_stock_rate=True.
+    out_default, _ = clip_curvature(
+      7.0,
+      0.0,
+      0.05,
+      0.0,
+      max_curvature_rate_override=0.06,
+    )
+    self.assertAlmostEqual(out_default, 5.0 / 49.0 * 0.01, places=5)
+
+    out_phase, _ = clip_curvature(
+      7.0,
+      0.0,
+      0.05,
+      0.0,
+      max_curvature_rate_override=0.06,
+      allow_below_stock_rate=True,
+    )
+    self.assertAlmostEqual(out_phase, 0.0006, places=5)
+
   def test_acceleration_limit_still_applies(self):
     # Override must NOT bypass lateral-acceleration protection.
     out, _ = clip_curvature(

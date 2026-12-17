@@ -113,16 +113,6 @@ class LowSpeedTurnGeometry:
         start_curv = 0.036 - 0.016 * speed_scale
         ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
         return min(ceiling, apex_limit), progress
-      if turn_sign < 0 and v_ego >= 5.6 and self.turn_yaw < math.radians(20.0):
-        # Rolling left turns above ~12.5 mph can cut across the opposing lane before
-        # rotating into the intersection; use a longer entry horizon than stop launches.
-        yaw_prog = _smoothstep(math.radians(4.0), math.radians(16.0), self.turn_yaw)
-        dist_prog = _smoothstep(3.5, 7.5, self.turn_dist)
-        progress = max(yaw_prog, dist_prog)
-        speed_scale = _clamp((v_ego - 5.6) / 3.4, 0.0, 1.0)
-        start_curv = 0.024 - 0.008 * speed_scale
-        ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
-        return min(ceiling, apex_limit), progress
       return apex_limit, 1.0
     yaw_progress = _smoothstep(math.radians(8.0), math.radians(20.0), self.turn_yaw)
     if turn_sign < 0:
@@ -314,6 +304,17 @@ class LowSpeedTurnGeometry:
       self.rolling_entry_limit = shaped
     self.prev_curvature = shaped
     return shaped
+
+  def rolling_entry_rate(self, v_ego: float, rate_in_end: float = 0.32) -> float | None:
+    """Return a yaw- and speed-weighted entry steering rate during rolling turn-in."""
+    if not self.active or self.turn_sign == 0 or self.from_stop or not math.isfinite(v_ego) or v_ego < 5.2:
+      return None
+    prog = max(
+      _smoothstep(math.radians(5.0), math.radians(22.0), self.turn_yaw),
+      _smoothstep(3.0, 11.0, self.turn_dist),
+    )
+    r0 = 0.18 - 0.12 * _smoothstep(5.2, 6.2, float(v_ego))
+    return r0 + prog * max(0.0, float(rate_in_end) - r0)
 
   def constrain_rolling_entry(self, request: float) -> float:
     """Keep tracking and dip hold from undoing a same-cycle geometry reduction."""

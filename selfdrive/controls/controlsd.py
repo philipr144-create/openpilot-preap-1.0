@@ -76,9 +76,9 @@ NAP_TURN_RATE_RELEASE_MPH = 22.0
 NAP_TURN_RATE_TRIGGER_CURVATURE = 0.020
 NAP_TURN_RATE_RELEASE_CURVATURE = 0.008
 
-# curvature / second (smoothly rolls across 10 ms ticks above physical EPAS capability)
-NAP_TURN_RATE_IN = 0.25
-NAP_TURN_RATE_OUT = 0.40
+# curvature / second (phase-dependent entry buildup -> mid-turn -> fast unwind)
+NAP_TURN_RATE_IN = 0.32
+NAP_TURN_RATE_OUT = 0.45
 
 
 def low_speed_turn_scale(v_ego: float, desired_curvature: float,
@@ -519,6 +519,7 @@ class Controls:
     # navigation ownership disappears at the apex.
     # ----------------------------------------------------------
     nap_turn_rate_override = None
+    nap_allow_below_stock_rate = False
 
     nap_turn_speed_mph = max(float(CS.vEgo), 0.0) * CV.MS_TO_MPH
     nap_target_curvature = float(new_desired_curvature)
@@ -551,7 +552,19 @@ class Controls:
       ):
         self.nap_turn_rate_assist_active = False
 
-    if self.nap_turn_rate_assist_active:
+    nap_rolling_phase_rate = (
+      self.low_speed_turn_geometry.rolling_entry_rate(CS.vEgo, NAP_TURN_RATE_IN)
+      if (
+        CC.latActive
+        and (one_blinker or city_turn_path)
+        and nap_turn_speed_mph <= NAP_TURN_RATE_ENABLE_MPH
+        and abs(nap_target_curvature) >= NAP_TURN_RATE_RELEASE_CURVATURE
+        and nap_target_curvature * self.low_speed_turn_geometry.turn_sign > 0.0
+      )
+      else None
+    )
+
+    if self.nap_turn_rate_assist_active or nap_rolling_phase_rate is not None:
       same_direction = (
         nap_prev_curvature == 0.0
         or nap_target_curvature == 0.0
@@ -563,12 +576,14 @@ class Controls:
         and abs(nap_target_curvature) > abs(nap_prev_curvature)
       )
 
-      # Enter decisively, but straighten even faster.
-      nap_turn_rate_override = (
-        NAP_TURN_RATE_IN
-        if winding_in
-        else NAP_TURN_RATE_OUT
-      )
+      if winding_in:
+        if nap_rolling_phase_rate is not None:
+          nap_turn_rate_override = nap_rolling_phase_rate
+          nap_allow_below_stock_rate = True
+        else:
+          nap_turn_rate_override = NAP_TURN_RATE_IN
+      elif self.nap_turn_rate_assist_active:
+        nap_turn_rate_override = NAP_TURN_RATE_OUT
 
     # ----------------------------------------------------------
     # NAP CITY TURN FINAL DIRECTION GUARD
@@ -661,6 +676,7 @@ class Controls:
       max_curvature_rate_override=nap_turn_rate_override,
       max_lateral_accel_bonus=city_curve_bonus,
       actuator_angle_envelope=preap_low_speed_hw_envelope,
+      allow_below_stock_rate=nap_allow_below_stock_rate,
     )
     lat_delay = self.sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 

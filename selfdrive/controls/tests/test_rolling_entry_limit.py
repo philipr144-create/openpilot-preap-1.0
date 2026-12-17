@@ -133,20 +133,43 @@ class RollingLimitTest(unittest.TestCase):
              steering_pressed=False, city_turn_path=True, dt=0.01, enabled=True)
     self.assertFalse(g.started_stopped)
 
-  def test_rolling_left_entry_shaped_and_preserved_then_releases(self):
-    self.ctl.curvature = -0.005
-    early_outs = []
-    for i in range(40):
+  def test_rolling_entry_phase_rate_shaped_then_releases(self):
+    from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+    # Rolling left entry at 6.5 m/s builds up gently (~0.06 rad/m/s initially) instead of
+    # snapping at full speed, then ramps toward NAP_TURN_RATE_IN (0.32) past initial yaw/dist.
+    early_steps = []
+    self.ctl.desired_curvature = 0.0
+    self.ctl.curvature = 0.0
+    for i in range(30):
       base, final = self.step(i, -0.045, speed=6.5, gap=3.0)
-      early_outs.append((base, final))
-    # Early rolling left entry is bounded below raw -0.045 and not undone by tracking
-    self.assertGreater(early_outs[0][0], -0.025)
-    self.assertEqual(early_outs[0][1], early_outs[0][0])
-    # Once past the rolling entry horizon, full turn curvature is available
-    for i in range(40, 140):
-      self.ctl.curvature = -0.040
-      base, _ = self.step(i, -0.045, speed=6.5, gap=3.0)
-    self.assertAlmostEqual(base, -0.045, places=4)
+      clipped, _ = clip_curvature(
+        6.5, self.ctl.desired_curvature, final, 0.0,
+        max_curvature_rate_override=self.ctl.low_speed_turn_geometry.rolling_entry_rate(6.5, 0.32),
+        allow_below_stock_rate=True,
+      )
+      self.ctl.desired_curvature = clipped
+      self.ctl.curvature = clipped
+      early_steps.append(abs(clipped))
+    # First tick starts well below full -0.045 and below stock 5.0/6.5^2 (~0.118/s -> 0.00118/tick)
+    self.assertLess(early_steps[0], 0.0010)
+    self.assertGreater(early_steps[0], 0.0005)
+    # After sufficient travel and rotation, phase rate ramps up and reaches the full turn request
+    for i in range(30, 150):
+      _, final = self.step(i, -0.045, speed=6.5, gap=3.0)
+      clipped, _ = clip_curvature(
+        6.5, self.ctl.desired_curvature, final, 0.0,
+        max_curvature_rate_override=self.ctl.low_speed_turn_geometry.rolling_entry_rate(6.5, 0.32),
+        allow_below_stock_rate=True,
+      )
+      self.ctl.desired_curvature = clipped
+      self.ctl.curvature = clipped
+    self.assertAlmostEqual(self.ctl.desired_curvature, -0.045, places=4)
+    # Stop-bar launches and exit unwinds do not use rolling phase throttling
+    stop_g = LowSpeedTurnGeometry()
+    stop_g.update(0.02, v_ego=0.0, actual_curvature=0.0, steering_angle_deg=0.0,
+                  left_blinker=False, right_blinker=True, lat_active=True,
+                  steering_pressed=False, city_turn_path=True, dt=0.01)
+    self.assertIsNone(stop_g.rolling_entry_rate(6.0))
 
   def test_noisy_road_edge_dip_never_jerks_and_release_ramps_smoothly(self):
     g = self.ctl.low_speed_turn_geometry

@@ -25,7 +25,8 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
                    max_curvature_rate_override=None,
                    max_lateral_accel_bonus=0.0,
-                   actuator_angle_envelope=False) -> tuple[float, bool]:
+                   actuator_angle_envelope=False,
+                   allow_below_stock_rate=False) -> tuple[float, bool]:
   # Standard path applies curvature slew, acceleration and absolute limits.
   # Authorized angle-controlled city turns can delegate the acceleration
   # envelope to their mandatory downstream vehicle-model angle limiter.
@@ -36,6 +37,8 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
 
   if max_curvature_rate_override is None:
     max_curvature_rate = stock_curvature_rate
+  elif allow_below_stock_rate:
+    max_curvature_rate = max(0.01, float(max_curvature_rate_override))
   else:
     max_curvature_rate = max(
       stock_curvature_rate,
