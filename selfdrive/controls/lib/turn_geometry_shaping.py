@@ -104,8 +104,7 @@ class LowSpeedTurnGeometry:
     if not self.from_stop:
       if turn_sign > 0 and v_ego >= 1.5 and self.turn_yaw < math.radians(24.0):
         # Rolling right turns can cut early across tight curb returns before the
-        # rear axle reaches the corner. Shape initial cut-in smoothly by speed/yaw
-        # while keeping left rolling turns unrestricted.
+        # rear axle reaches the corner. Shape initial cut-in smoothly by speed/yaw.
         yaw_prog = _smoothstep(math.radians(6.0), math.radians(22.0), self.turn_yaw)
         dist_prog = _smoothstep(0.6, 3.6, self.turn_dist)
         progress = max(yaw_prog, dist_prog)
@@ -113,7 +112,16 @@ class LowSpeedTurnGeometry:
         start_curv = 0.036 - 0.016 * speed_scale
         ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
         return min(ceiling, apex_limit), progress
-      # Rolling left turns should not be held down below the rear-track swept-path ceiling.
+      if turn_sign < 0 and v_ego >= 5.6 and self.turn_yaw < math.radians(20.0):
+        # Rolling left turns above ~12.5 mph can cut across the opposing lane before
+        # rotating into the intersection; use a longer entry horizon than stop launches.
+        yaw_prog = _smoothstep(math.radians(4.0), math.radians(16.0), self.turn_yaw)
+        dist_prog = _smoothstep(3.5, 7.5, self.turn_dist)
+        progress = max(yaw_prog, dist_prog)
+        speed_scale = _clamp((v_ego - 5.6) / 3.4, 0.0, 1.0)
+        start_curv = 0.024 - 0.008 * speed_scale
+        ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
+        return min(ceiling, apex_limit), progress
       return apex_limit, 1.0
     yaw_progress = _smoothstep(math.radians(8.0), math.radians(20.0), self.turn_yaw)
     if turn_sign < 0:
@@ -254,6 +262,9 @@ class LowSpeedTurnGeometry:
       return raw
 
     ceiling, progress = self._entry_ceiling(self.turn_sign, speed)
+    # Never collapse curvature below the current delivered steering angle on mid-turn takeover release.
+    if prev_same_sign and actual_curvature * self.turn_sign > 0.0:
+      ceiling = max(ceiling, min(self._max_apex_curvature(self.turn_sign, speed), abs(actual_curvature)))
     mag = min(abs(raw), ceiling)
     mag += self.entry_release * (abs(raw) - mag)
 
@@ -265,6 +276,26 @@ class LowSpeedTurnGeometry:
         avail_offtrack = max(0.08, edge_dist - envelope)
         edge_limit = max(0.020, rear_offtrack_curvature_limit(self.wheelbase, avail_offtrack))
         mag = min(mag, edge_limit)
+      elif (
+        not self.started_stopped
+        and speed >= 5.5
+        and self.turn_yaw < math.radians(16.0)
+        and edge_dist is not None
+        and edge_dist < 2.35
+      ):
+        edge_stds = getattr(model, "roadEdgeStds", None)
+        std_ok = (edge_stds is None or len(edge_stds) < 2
+                  or not math.isfinite(edge_stds[1]) or float(edge_stds[1]) <= 2.0)
+        if std_ok:
+          edge_tight = _clamp((2.35 - edge_dist) / 0.70, 0.0, 1.0)
+          speed_weight = _clamp((speed - 5.5) / 3.0, 0.0, 1.0)
+          entry_prog = max(
+            _smoothstep(math.radians(4.0), math.radians(16.0), self.turn_yaw),
+            _smoothstep(4.0, 8.0, self.turn_dist),
+          )
+          curb_start = 0.010 - 0.004 * edge_tight * speed_weight
+          early_curb_limit = curb_start + entry_prog * max(0.0, ceiling - curb_start)
+          mag = min(mag, early_curb_limit)
 
     # Match NAP_TURN_RATE_IN (0.80 rad/m/s) on rolling turns; only smooth initial
     # stop-bar rollout (0.55 -> 0.85 rad/m/s) to prevent sudden stop-line snaps.

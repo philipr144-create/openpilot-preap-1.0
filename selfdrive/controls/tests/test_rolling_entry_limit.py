@@ -132,3 +132,33 @@ class RollingLimitTest(unittest.TestCase):
              left_blinker=False, right_blinker=False, lat_active=True,
              steering_pressed=False, city_turn_path=True, dt=0.01, enabled=True)
     self.assertFalse(g.started_stopped)
+
+  def test_rolling_left_entry_shaped_and_preserved_then_releases(self):
+    self.ctl.curvature = -0.005
+    early_outs = []
+    for i in range(40):
+      base, final = self.step(i, -0.045, speed=6.5, gap=3.0)
+      early_outs.append((base, final))
+    # Early rolling left entry is bounded below raw -0.045 and not undone by tracking
+    self.assertGreater(early_outs[0][0], -0.025)
+    self.assertEqual(early_outs[0][1], early_outs[0][0])
+    # Once past the rolling entry horizon, full turn curvature is available
+    for i in range(40, 140):
+      self.ctl.curvature = -0.040
+      base, _ = self.step(i, -0.045, speed=6.5, gap=3.0)
+    self.assertAlmostEqual(base, -0.045, places=4)
+
+  def test_rolling_right_curb_proximity_vs_open_shoulder(self):
+    # Tight right road edge (~2.0 m) at 8.4 m/s caps early premature turn-in
+    self.ctl.curvature = 0.004
+    for i in range(3):
+      base_tight, final_tight = self.step(i, 0.012, speed=8.4, gap=2.0)
+    self.assertLess(base_tight, 0.010)
+    self.assertEqual(final_tight, base_tight)
+
+    # Open right shoulder (3.5 m) leaves moderate 0.012 request unobstructed
+    self.setUp()
+    self.ctl.curvature = 0.004
+    for i in range(3):
+      base_open, _ = self.step(i, 0.012, speed=8.4, gap=3.5)
+    self.assertAlmostEqual(base_open, 0.012, places=6)
