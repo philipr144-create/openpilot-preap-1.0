@@ -2,6 +2,8 @@
 #include "system/camerad/cameras/spectra.h"
 
 #include <poll.h>
+#include <sched.h>
+#include <chrono>
 #include <sys/ioctl.h>
 
 #include <algorithm>
@@ -271,7 +273,21 @@ void camerad_thread() {
 
   // poll events
   LOG("-- Dequeueing Video events");
+  // Sentry can start this thread while the big cores are offline. Linux
+  // may also widen the mask on hot-unplug. Recheck across every wakeup
+  // without restarting the camera stream or changing scheduling priority.
+  auto next_affinity_check = std::chrono::steady_clock::now();
   while (!do_exit) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_affinity_check) {
+      next_affinity_check = now + std::chrono::milliseconds(250);
+      cpu_set_t mask;
+      if (sched_getaffinity(0, sizeof(mask), &mask) == 0 &&
+          (!CPU_ISSET(6, &mask) || CPU_COUNT(&mask) != 1)) {
+        // A failed request leaves the existing mask intact while parked.
+        util::set_core_affinity({6});
+      }
+    }
     struct pollfd fds[1] = {{.fd = m.video0_fd, .events = POLLPRI}};
     int ret = poll(fds, std::size(fds), 1000);
     if (ret < 0) {

@@ -201,6 +201,18 @@ def find_preset_index(presets: list, value, default: int = 0) -> int:
 
 PREAP_TOGGLES = [
     {
+        "param": "NAPLowSpeedHandoff",
+        "title": "Low-Speed Brake Handoff",
+        "description": "Below 7 mph, braking pauses speed control. You must hold the car stopped. Release both pedals, then press the accelerator to request resume. Requires Brake + Throttle Resume. Brake release alone never starts the car.",
+        "type": "bool"
+    },
+    {
+        "param": "NAPAutoExpSpeedSwitch",
+        "title": "Auto Exp/Normal Speed Switch",
+        "description": "Automatically switch to Experimental mode below 35 mph for city driving and back to Normal mode above 42 mph on highways.",
+        "type": "bool"
+    },
+    {
         "param": "NAPBrakeThrottleResume",
         "title": "Brake + Throttle Resume",
         "description": "After braking out of pedal speed control, release the brake and briefly tap then release the accelerator below 7 mph to resume. Brake release alone never resumes.",

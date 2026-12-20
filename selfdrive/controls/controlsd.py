@@ -136,6 +136,7 @@ class Controls:
     self.rolling_entry_shadow = RollingEntryShadow()
     self.dynamic_turn_tracking = DynamicTurnTracking()
     self.dynamic_turn_tracking_enabled = False
+    self.nap_city_turns_enabled = False
     self.nap_turn_rate_assist_active = False
     self._midturn_dip_ticks = 0
     self.lane_centering_enabled = False
@@ -229,14 +230,18 @@ class Controls:
                                         and int(self.params.get("NAPPitchAssistMode", return_default=True)) == 2)
       except (TypeError, ValueError, OSError):
         self.nap_hill_feedback_enabled = False
+    scarab = (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and self.CP.openpilotLongitudinalControl
+              and not self.CP.pcmCruise and self.sm['selfdriveState'].experimentalMode)
+    if scarab:
+      self.LoC.grade_ff = 0.0
     cruise_capture_speed = None
     if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
         and self.normal_cruise_smoothing_enabled
         and CC.longActive and not CS.gasPressed and not CS.brakePressed
         and long_plan.allowThrottle and not long_plan.hasLead and not long_plan.shouldStop
         and not model_v2.action.shouldStop
-        and (self.sm['selfdriveState'].experimentalMode
-             or long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise)
+        and not scarab
+        and long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise
         and self.sm.all_checks(['carState', 'longitudinalPlan', 'modelV2', 'selfdriveState'])):
       cruise_capture_speed = CS.vCruise * CV.KPH_TO_MS
       plan_speeds = getattr(long_plan, 'speeds', None)
@@ -250,7 +255,7 @@ class Controls:
     self.nap_hill_feedback_was_active = bool(CC.longActive)
     hill_load_accel = None
     grade_accel = None
-    if (self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
+    if (not scarab and self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
         and CC.longActive and not CS.gasPressed and not CS.brakePressed
         and CS.vEgo >= 8.0
         and self.calibrated_pose is not None
@@ -263,10 +268,21 @@ class Controls:
         grade_accel = 9.81 * math.sin(pitch)
         if cruise_capture_speed is not None:
           hill_load_accel = max(0., grade_accel)
+    scarab_capture_speed = None
+    if (scarab and CC.longActive and not CS.gasPressed and not CS.brakePressed
+        and long_plan.allowThrottle and not long_plan.hasLead and not long_plan.shouldStop
+        and not model_v2.action.shouldStop and not CS.leftBlinker and not CS.rightBlinker
+        and CS.vEgo >= 5.0 and abs(self.curvature) <= 0.005
+        and abs(model_v2.action.desiredCurvature) <= 0.005
+        and self.sm.all_checks(['carState', 'longitudinalPlan', 'modelV2', 'selfdriveState'])):
+      scarab_capture_speed = CS.vCruise * CV.KPH_TO_MS
+      plan_speeds = getattr(long_plan, 'speeds', None)
+      if plan_speeds is not None and len(plan_speeds) > 0 and math.isfinite(plan_speeds[-1]) and plan_speeds[-1] > 1.0:
+        scarab_capture_speed = min(scarab_capture_speed, float(plan_speeds[-1]))
     actuators.accel = float(self.LoC.update(
       CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
       cruise_capture_speed=cruise_capture_speed, hill_load_accel=hill_load_accel,
-      grade_accel=grade_accel,
+      grade_accel=grade_accel, scarab_capture_speed=scarab_capture_speed,
       personality=self.sm['selfdriveState'].personality))
 
     # Steering PID loop and lateral MPC
@@ -292,7 +308,8 @@ class Controls:
     # Existing subscriber only; no diagnostic readers or extra process.
     if self.sm.frame % 10 == 0:
       self.lane_clearance_guard_enabled = self.params.get_bool("NAPLaneClearanceGuard")
-      self.dynamic_turn_tracking_enabled = read_turn_tracking(self.params) and self.params.get_bool("NAPCityTurns")
+      self.nap_city_turns_enabled = self.params.get_bool("NAPCityTurns")
+      self.dynamic_turn_tracking_enabled = read_turn_tracking(self.params) and self.nap_city_turns_enabled
 
     if self.sm.frame % 100 == 0:
       self.wide_low_speed_turns_enabled = self.params.get_bool("NAPWideLowSpeedTurns")
@@ -303,7 +320,11 @@ class Controls:
 
     decision = getattr(self.navigation_turn_commit, 'decision', None)
     manual_city_intent = manual_turn_intent(CS, decision, model_v2, time.monotonic())
-    city_turn_path = manual_city_intent or getattr(self.navigation_turn_commit, 'active', False)
+    # Keep the existing validated executor and rolling-entry geometry limits.
+    # A lamp by itself is not a qualified manual turn.
+    manual_city_conditioning = (self.nap_city_turns_enabled and CC.latActive
+                                and manual_turn_intent(CS, decision, model_v2, time.monotonic(), approach=True))
+    city_turn_path = manual_city_conditioning or manual_city_intent or getattr(self.navigation_turn_commit, 'active', False)
     # City turns must follow their model/commit path through the normal safety
     # limits, without an extra entrance-radius expansion or steering delay.
     wide_turns_enabled = getattr(self, 'wide_low_speed_turns_enabled', False) and not city_turn_path and not getattr(self, 'nap_turn_rate_assist_active', False)
@@ -477,7 +498,7 @@ class Controls:
       city_turn_path=city_turn_path,
       model=model_v2,
       dt=DT_CTRL,
-      enabled=self.CP.carFingerprint == "TESLA_MODEL_S_PREAP",
+      enabled=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and not scarab and not city_turn_path),
     )
 
     # Optional tracking correction, before all ordinary curvature/actuator limits.
@@ -486,7 +507,9 @@ class Controls:
     tracking_base = new_desired_curvature
     new_desired_curvature = self.dynamic_turn_tracking.update(
       tracking_base, self.curvature, CS.vEgo, model_v2, tracking_plan,
-      enabled=(self.dynamic_turn_tracking_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
+      enabled=(self.dynamic_turn_tracking_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+               and not scarab and not manual_city_conditioning and not manual_city_intent
+               and not self.navigation_turn_commit.unified_manual.active),
       active=CC.latActive,
       healthy=(self.sm.all_checks(['modelV2', 'liveCalibration', 'carState', 'liveParameters'])
                and self.sm['liveCalibration'].calStatus == log.LiveCalibrationData.Status.calibrated
@@ -588,24 +611,18 @@ class Controls:
     # ----------------------------------------------------------
     # NAP CITY TURN FINAL DIRECTION GUARD
     #
-    # The physical City Turns blinker owns LEFT/RIGHT intent below
-    # the City Turns speed limit. navigation_turn_commit already
-    # suppresses contradictory model curvature early in the pipeline,
-    # but this second guard is intentionally immediately before
-    # clip_curvature() so later trajectory processing cannot reintroduce
-    # an opposite-direction target.
-    #
-    # IMPORTANT: this does not force a turn and does not bypass the
-    # normal curvature/rate limiter. An opposite request is changed to
-    # straight (0.0); clip_curvature() then safely unwinds delivered
-    # curvature before entering the requested direction.
+    # The unified manual owner publishes direction intent; its executor
+    # verifies fresh, matching geometry before enabling this sole final veto.
+    # No earlier manual directional veto or independent turn lifecycle runs.
+    # An opposite request is changed to zero only while the verified guard
+    # is active. All ordinary curvature/rate and actuator limits still apply.
     # ----------------------------------------------------------
     city_direction_guard = (
       CC.latActive
       and one_blinker
       and nap_turn_speed_mph <= 25.0
       and manual_city_intent
-      and self.navigation_turn_commit.active
+      and self.navigation_turn_commit.unified_manual.direction_guard
       and self.navigation_turn_commit.side == ('left' if CS.leftBlinker else 'right')
       and not CS.steeringPressed
       and not getattr(CS, "steeringDisengage", False)
@@ -652,7 +669,8 @@ class Controls:
 
     # Bounded 0.10 s mid-turn dip hysteresis prevents brief model chatter from
     # unwinding steering mid-corner and tripping the blinker stalk cancel cam.
-    if (CC.latActive
+    if (not scarab and not city_turn_path
+        and CC.latActive
         and nap_turn_speed_mph < 25.0
         and (one_blinker or city_turn_path or self.nap_turn_rate_assist_active)
         and abs(self.desired_curvature) >= 0.012

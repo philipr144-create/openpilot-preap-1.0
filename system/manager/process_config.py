@@ -77,6 +77,10 @@ def always_run(started: bool, params: Params, CP: car.CarParams) -> bool:
 def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started
 
+def nap_city_geometry(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not CP.notCar and CP.carFingerprint == "TESLA_MODEL_S_PREAP" and params.get_bool("NAPCityTurns")
+
+
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
@@ -113,6 +117,7 @@ procs = [
   PythonProcess("calibrationd", "selfdrive.locationd.calibrationd", only_onroad),
   PythonProcess("torqued", "selfdrive.locationd.torqued", only_onroad),
   PythonProcess("controlsd", "selfdrive.controls.controlsd", and_(not_joystick, iscar)),
+  PythonProcess("nap_city_geometryd", "selfdrive.controls.lib.city_turn_geometryd", nap_city_geometry, enabled=False),
   PythonProcess("joystickd", "tools.joystick.joystickd", or_(joystick, notcar)),
   PythonProcess("selfdrived", "selfdrive.selfdrived.selfdrived", only_onroad),
   PythonProcess("card", "selfdrive.car.card", only_onroad),

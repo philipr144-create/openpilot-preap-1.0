@@ -14,7 +14,7 @@ import time
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.turn_steering_gate import matching_signal
-from openpilot.selfdrive.controls.lib.turn_context import driver_braking, paired_decision, manual_turn_intent, city_turns_enabled, navigation_turn_intent
+from openpilot.selfdrive.controls.lib.turn_context import driver_braking, paired_decision, city_turns_enabled, navigation_turn_intent
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 
@@ -39,15 +39,15 @@ REACQUIRE_SECONDS = 0.75
 class NavigationTurnCommit:
   def __init__(self):
     self.params = Params()
-    self.manual = ManualTurnCommit()
+    self.manual = ManualTurnCommit()  # legacy navigation-only executor
+    from openpilot.selfdrive.controls.lib.unified_city_turn import UnifiedTurnExecutor
+    self.unified_manual = UnifiedTurnExecutor()
     self.navigation_geometry = NavigationGeometryCommit()
     self.enabled = False
     self.last_param_read = -1e9
     self.last_read = -1e9
     self.last_diagnostic = -1e9
     self.decision = None
-    self.manual_veto_direction = 0
-    self.manual_veto_until = -math.inf
 
     self.active = False
     self.state = "OFF"
@@ -92,6 +92,7 @@ class NavigationTurnCommit:
 
       mode = (d.get('city_turn_plan') or {}).get('coordination_version') == 1
       if mode != getattr(self, '_coordination_mode', False):
+        self.unified_manual.reset()
         self.manual.reset()
         self.navigation_geometry.suspend()
       self._coordination_mode = mode
@@ -126,6 +127,7 @@ class NavigationTurnCommit:
     self.model_curvature = float(curvature)
     self.output_curvature = float(curvature)
 
+    self.unified_manual.active = self.unified_manual.direction_guard = False
     d = self.decision if isinstance(self.decision, dict) else {}
     nav_key = (d.get('route_id'), d.get('maneuver_id'))
     if not hasattr(self, '_cancelled_navigation_keys'):
@@ -142,10 +144,9 @@ class NavigationTurnCommit:
         return curvature
 
     if not getattr(self, 'city_enabled', False):
+      self.unified_manual.reset()
       self.manual.cancel()
       self.navigation_geometry.suspend()
-      self.manual_veto_direction = 0
-      self.manual_veto_until = -math.inf
       self.driver_assisting = False
       self.reacquire_start = None
       self.state = 'CITY TURNS OFF'
@@ -157,6 +158,7 @@ class NavigationTurnCommit:
     if identity!=getattr(self,'_city_identity',None):
       self.manual.reset();self.manual.blocked=False;self._city_identity=identity
     if isinstance(nav_turn,dict):
+      self.unified_manual.reset()
       # Navigation uses the same acquired-path executor, with explicit owner
       # validation below. It never pretends to be a physical driver request.
       self.navigation_geometry.suspend()
@@ -169,83 +171,20 @@ class NavigationTurnCommit:
       self.side=self.manual.side;self.floor=self.manual.floor;self.output_curvature=output
       return output
 
-    manual_output = self.manual.update(curvature, CS, lat_active, self.decision,
-                                       model, healthy, actual_curvature, now)
-    if self.manual.active:
-      self.active = True
-      self.state = self.manual.state
-      self.side = self.manual.side
-      self.floor = self.manual.floor
+    # Physical-stalk turns use a single published lifecycle. Never fall
+    # back to the legacy manual lifecycle or its early directional veto.
+    # Keep the separate existing navigation-only non-city path below.
+    if d.get('source') not in ('navigation', 'navigation_city_turn'):
+      manual_output = self.unified_manual.update(curvature, CS, lat_active, d, model, healthy, now)
+      self.active = self.unified_manual.active
+      self.state = self.unified_manual.state
+      self.side = self.unified_manual.side
+      self.floor = self.unified_manual.floor
       self.output_curvature = manual_output
       self.driver_assisting = False
       self.reacquire_start = None
       return manual_output
-
-    # ----------------------------------------------------------
-    # City Turns directional veto.
-    #
-    # If City Turns has identified a genuine driver-owned manual turn,
-    # the blinker chooses the allowed direction. While positive turn
-    # commitment is still accumulating, contradictory model curvature
-    # is suppressed to straight rather than steering the wrong way.
-    # ----------------------------------------------------------
-    d = self.decision
-    if isinstance(d, dict) and lat_active:
-      direction = d.get("manual_turn_direction")
-      one_blinker = bool(CS.leftBlinker) != bool(CS.rightBlinker)
-
-      # Direction veto adds no turn curvature. Accept a bounded publication
-      # skew for fresh, classified driver intent; positive turn seeding above
-      # still requires its original <=2-frame pairing and geometry checks.
-      decision_frame = d.get('frame_id')
-      model_frame = getattr(model, 'frameId', None)
-      bounded_skew = (type(decision_frame) is int and type(model_frame) is int
-                      and abs(decision_frame - model_frame) <= 6)
-      fresh_direction = (bounded_skew
-                         and manual_turn_intent(CS, d, model, now, require_pair=False))
-      manual_valid = (
-        fresh_direction
-        and
-        one_blinker
-        and healthy
-        and d.get("city_turns_enabled") is True
-        and d.get("signal_owner") == "driver"
-        and d.get("tap_signal_active") is False
-        and d.get("synthetic_indicator_request") == "none"
-        and d.get("model_evaluated") is True
-        and -0.1 <= CS.vEgo <= COMMIT_SPEED_MPH * CV.MPH_TO_MS
-        and str(CS.gearShifter) in ("drive", "low", "sport", "eco")
-        and not CS.steeringPressed
-        and not getattr(CS, "steeringDisengage", False)
-        and CS.canValid
-      )
-
-      if manual_valid and direction in (1, 2):
-        requested_sign = -1.0 if direction == 1 else 1.0
-        expected = "turnLeft" if direction == 1 else "turnRight"
-
-        matching_lamp = (
-          (direction == 1 and bool(CS.leftBlinker))
-          or (direction == 2 and bool(CS.rightBlinker))
-        )
-
-        if matching_lamp and not (CS.leftBlindspot if direction == 1 else CS.rightBlindspot):
-          signed_curvature = requested_sign * float(curvature)
-          # A fresh physical hold owns direction even while the model is
-          # still waiting to choose a corner. This is only a veto: no positive
-          # blinker-side boost. Once the maneuver is handed back/cancelled,
-          # leave the model free to make its exit alignment corrections.
-          guard_allowed = (d.get('manual_turn_blocked') is not True and not self.manual.blocked)
-          if guard_allowed and signed_curvature < 0.0:
-            if ManualTurnCommit.alignment_correction(model, curvature):
-              self.state = "MANUAL ALIGNMENT"
-              self.side = "left" if direction == 1 else "right"
-              return curvature
-            self.active = True
-            self.state = "MANUAL VETO"
-            self.side = "left" if direction == 1 else "right"
-            self.output_curvature = 0.0
-            return 0.0
+    self.unified_manual.reset()
 
     if not self.enabled:
       self.driver_assisting = False
@@ -399,6 +338,12 @@ class ManualTurnCommit:
   # A short, geometry-derived seed assists initial selection only. Never
   # impose the old fixed .045/.055 curvature after the model picks a path.
   SEED_MAX_CURVATURE = 0.032
+  PATH_MAX_CURVATURE = 0.085
+  WHEELBASE_M = 2.96
+  HALF_WIDTH_M = 0.982
+  FRONT_OVERHANG_M = 0.95
+  REAR_OVERHANG_M = 1.07
+  FOOTPRINT_MAX_IN_CUT_M = 0.20
   MODEL_AUTHORITY_CURVATURE = MIN_CURVATURE
   STOP_RELEASE_SPEED = 1.0
   STOP_EVIDENCE_SECONDS = 0.10
@@ -733,10 +678,11 @@ class ManualTurnCommit:
 
   @staticmethod
   def geometry_floor(model, sign):
-    """Small signed-side curvature floor derived from proven future path geometry."""
+    """Signed-side curvature floor derived from Scarab's predicted path geometry."""
     try:
       ts = list(model.position.t)
       xs = list(model.position.x)
+      ys = list(model.position.y)
       yaw = list(model.orientation.z)
 
       indices = [
@@ -746,17 +692,23 @@ class ManualTurnCommit:
       if not indices:
         return ManualTurnCommit.EARLY_CURVATURE_FLOOR
 
-      i = indices[-1]
-      forward = max(0.5, xs[i] - xs[0])
-      heading = max(0.0, sign * (yaw[i] - yaw[0]))
-
-      # Rough path curvature is heading / forward distance.
-      # Use only half of it as an early commitment floor.
-      path_floor = 0.5 * heading / forward
+      # Evaluate both near-term (<=1.8s) and 3s path arc curvature so tight 90 deg
+      # corners get full path-derived support while gentle bends stay mild.
+      path_floor = 0.0
+      for i in indices:
+        dx = xs[i] - xs[0]
+        dy = sign * (ys[i] - ys[0])
+        arc = math.hypot(dx, dy)
+        if arc < 0.8:
+          continue
+        heading = max(0.0, sign * (yaw[i] - yaw[0]))
+        k_hdg = 0.75 * heading / arc
+        k_arc = 2.0 * max(0.0, dy) / (dx * dx + dy * dy)
+        path_floor = max(path_floor, min(k_hdg, k_arc * 1.15) if k_arc > 0 else k_hdg)
 
       return max(
         ManualTurnCommit.EARLY_CURVATURE_FLOOR,
-        min(0.035, path_floor),
+        min(0.085, path_floor),
       )
     except (AttributeError, TypeError, ValueError, OverflowError):
       return ManualTurnCommit.EARLY_CURVATURE_FLOOR
@@ -781,7 +733,7 @@ class ManualTurnCommit:
         return 0.0
       cosine, sine = math.cos(yaw[0]), math.sin(yaw[0])
       distance = 0.0
-      limits = []
+      sample_bounds = []
       for i in range(1, len(xs)):
         step = math.hypot(xs[i] - xs[i-1], ys[i] - ys[i-1])
         if step > 40.0:
@@ -799,8 +751,71 @@ class ManualTurnCommit:
           return 0.0
         # Exact curvature of a circle tangent to the origin heading and
         # passing through this point, plus an independent heading bound.
-        limits.extend((2.0 * lateral / (forward**2 + lateral**2), heading / distance))
-      return min(ManualTurnCommit.SEED_MAX_CURVATURE, *limits) if limits else 0.0
+        # Validate direction across the full 1.5 s / 6.0 m window, but bound
+        # added entry steering to the near-term <= 0.5 s horizon so apex
+        # curvature is not pulled forward into corner-cutting.
+        if ts[i] <= 0.5:
+          sample_bounds.append(min(2.0 * lateral / (forward**2 + lateral**2), heading / distance))
+      return min(ManualTurnCommit.PATH_MAX_CURVATURE, max(sample_bounds)) if sample_bounds else 0.0
+    except (AttributeError, TypeError, ValueError, OverflowError):
+      return 0.0
+
+  @staticmethod
+  def footprint_ceiling(model, sign, max_in_cut_m=FOOTPRINT_MAX_IN_CUT_M, horizon_t=1.0):
+    """Bound curvature so the 4-corner + rear-wheel footprint stays within max_in_cut_m
+    inside Scarab's predicted path over horizon_t (prevents curb corner-cutting)."""
+    try:
+      xs, ys, ts = list(model.position.x), list(model.position.y), list(model.position.t)
+      yaw = list(model.orientation.z)
+      if (sign not in (-1, 1) or not 3 <= len(xs) <= 64
+          or not len(xs) == len(ys) == len(ts) == len(yaw)
+          or not all(math.isfinite(v) for v in (*xs, *ys, *ts, *yaw))):
+        return 0.0
+      c0, s0 = math.cos(yaw[0]), math.sin(yaw[0])
+      pts = []
+      dist = 0.0
+      for i in range(1, len(xs)):
+        dist += math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1])
+        if ts[i] > horizon_t:
+          break
+        if dist < 0.5:
+          continue
+        dx, dy = xs[i] - xs[0], ys[i] - ys[0]
+        pts.append((dist, c0 * dx + s0 * dy, sign * (-s0 * dx + c0 * dy), sign * (yaw[i] - yaw[0])))
+      if not pts:
+        return 0.0
+      body = ((0.0, ManualTurnCommit.HALF_WIDTH_M),
+              (-ManualTurnCommit.REAR_OVERHANG_M, ManualTurnCommit.HALF_WIDTH_M),
+              (ManualTurnCommit.WHEELBASE_M + ManualTurnCommit.FRONT_OVERHANG_M, ManualTurnCommit.HALF_WIDTH_M))
+
+      def _ok(k):
+        for d_s, px, py, phdg in pts:
+          if k < 1e-6:
+            cx, cy, chdg = d_s, 0.0, 0.0
+          else:
+            cx = math.sin(k * d_s) / k
+            cy = (1.0 - math.cos(k * d_s)) / k
+            chdg = k * d_s
+          nx, ny = -math.sin(phdg), math.cos(phdg)
+          c_p, s_p = math.cos(phdg), math.sin(phdg)
+          c_k, s_k = math.cos(chdg), math.sin(chdg)
+          for bx, by in body:
+            sx = px + bx * c_p - by * s_p
+            sy = py + bx * s_p + by * c_p
+            kx = cx + bx * c_k - by * s_k
+            ky = cy + bx * s_k + by * c_k
+            if (kx - sx) * nx + (ky - sy) * ny > max_in_cut_m:
+              return False
+        return True
+
+      lo, hi = 0.0, ManualTurnCommit.PATH_MAX_CURVATURE
+      for _ in range(12):
+        mid = 0.5 * (lo + hi)
+        if _ok(mid):
+          lo = mid
+        else:
+          hi = mid
+      return lo
     except (AttributeError, TypeError, ValueError, OverflowError):
       return 0.0
 
@@ -988,7 +1003,7 @@ class ManualTurnCommit:
 
     if self.intent_seed_start is not None and credible:
       self.floor = min(
-        self.SEED_MAX_CURVATURE,
+        self.PATH_MAX_CURVATURE,
         self.MAX_ACCEL / cs.vEgo**2,
         self.geometry_floor(model, sign),
       )
@@ -1023,7 +1038,7 @@ class ManualTurnCommit:
             self.started_from_stop = starting_from_stop
 
           self.floor = min(
-            self.SEED_MAX_CURVATURE,
+            self.PATH_MAX_CURVATURE,
             self.MAX_ACCEL / cs.vEgo**2,
             self.geometry_floor(model, sign),
           )
@@ -1070,7 +1085,8 @@ class ManualTurnCommit:
     # Every added entry request needs support in this current near path.
     # Do not retain a seed from an earlier frame or a distant bend.
     entry_seed_limit = self.entry_seed_ceiling(model, sign)
-    self.floor = min(self.floor, entry_seed_limit)
+    footprint_limit = self.footprint_ceiling(model, sign)
+    self.floor = min(self.floor, entry_seed_limit, footprint_limit)
 
     if intent_seed_grace:
       ramp = min(
@@ -1111,16 +1127,18 @@ class ManualTurnCommit:
 
     signed_curvature = sign * curvature
 
-    # Once the model supplies usable matching curvature, follow it through
-    # the whole unwind. Do not reapply a floor as its curvature falls at exit.
-    self.model_acquired = self.model_acquired or signed_curvature >= self.MODEL_AUTHORITY_CURVATURE
-    if self.model_acquired:
+    # Yield to Scarab on unwind/exit, but keep path-derived floor active during
+    # tight cornering if instantaneous desiredCurvature under-steers the path.
+    if self.heading >= self.EXIT_MIN_HEADING and self.turn_exit_evidence(model, curvature):
+      self.model_acquired = True
       self.state = 'MANUAL MODEL PATH'
       return sign * max(0.0, signed_curvature)
 
     return sign * max(signed_curvature, floor)
 
 
+
+from openpilot.selfdrive.controls.lib.intersection_entry import EntryObservation, IntersectionEntryMonitor
 
 class CityTurnIntent:
   """Motion-bounded model conditioning from qualified physical driver intent.
@@ -1134,6 +1152,7 @@ class CityTurnIntent:
   """
 
   spatial_preview_enabled = False
+  intersection_entry_gating = True
   ROLLING_PREVIEW_SECONDS = 2.0
   ROLLING_PREVIEW_DISTANCE_M = 25.0
 
@@ -1195,6 +1214,7 @@ class CityTurnIntent:
     self.last_event = None
     self.peak_actual_curvature = 0.
     self.exit_mode = None
+    self.entry_monitor = IntersectionEntryMonitor()
 
   def suspend(self, reason="FRESH_EVIDENCE_REQUIRED"):
     """Yield all added authority; require fresh evidence without a signal reset."""
@@ -1438,9 +1458,47 @@ class CityTurnIntent:
         self.phase, self.reason = 'CANDIDATE', 'EARLY_GEOMETRY_LOCK' if self.turn_locked else 'EARLY_INTENT'
         self.last_gates['turn_locked'] = self.turn_locked
         return False
+      entry_ok = (
+        self.started is not None
+        or ManualTurnCommit.directional_entry_evidence(model, sign, speed)
+        or self.obvious_future_corner(model, sign)
+        or (self.spatial_preview_enabled or preview_used) and credible and raw >= -0.002
+      )
       # Intent can begin while stopped/creeping, after six fresh frames.
-      # Requesting a model direction never arms a blind actuator turn floor.
-      if (speed <= self.LOW_INTENT_START_SPEED or rolling_ready or rolling_preview) and self.started is None:
+      # When intersection_entry_gating is enabled, deceleration or steady city
+      # speed on a straight approach CANNOT arm model conditioning until the
+      # live IntersectionEntryMonitor corroborates turning geometry.
+      try:
+        _llp = list(getattr(model, 'laneLineProbs', ()))
+        max_lane_prob = max(float(p) for p in _llp[1:3]) if len(_llp) >= 3 else None
+      except (TypeError, ValueError):
+        max_lane_prob = None
+      entry_state = self.entry_monitor.update(EntryObservation(
+        frame_id=frame,
+        now=now,
+        direction=direction,
+        speed_mps=speed,
+        path_credible=bool(credible),
+        entry_geometry_ok=bool(entry_ok),
+        signed_heading_deg=math.degrees(evidence[1]),
+        signed_model_curvature=evidence[2],
+        actual_curvature=actual_curvature,
+        measured_turn_heading_deg=math.degrees(self.heading),
+        decelerating=bool(approach_held and not rebound),
+        stationary_or_creep=bool(speed <= self.QUEUE_ENTER_SPEED or self.queue_waiting),
+        max_lane_prob=max_lane_prob,
+        exit_evidence=exit_mode is not None,
+        driver_override=bool(driver_assisting),
+        model_valid=not transient_unavailable,
+      ))
+      if self.intersection_entry_gating:
+        self.last_gates['entry_state'] = entry_state
+        self.last_gates['entry_verified'] = self.entry_monitor.allow_desire_cue
+      allow_unverified_arm = (
+        not self.intersection_entry_gating
+        and (speed <= self.LOW_INTENT_START_SPEED or rolling_ready or rolling_preview)
+      )
+      if allow_unverified_arm and self.started is None:
         if self.stop_intent_since is None:
           self.stop_intent_since = now
         self.stop_intent_frames += 1
@@ -1464,7 +1522,7 @@ class CityTurnIntent:
       # but positive steering still requires its independent matching path.
       if self.started is not None and not credible and self.exit_since is None:
         stop_grace = (
-          (self.started_from_stop or self.queue_waiting)
+          (self.started_from_stop or self.queue_waiting or self.intent_origin == 'intersection_entry_verified')
           and (not self.intent_path_acquired or self.heading < ManualTurnCommit.EXIT_MIN_HEADING)
           and self.search_elapsed < ManualTurnCommit.MAX_SECONDS
           and self.search_distance <= self.LOW_INTENT_MAX_DISTANCE
@@ -1494,18 +1552,15 @@ class CityTurnIntent:
         if stop_grace or rolling_preview_grace:
           self.last_evidence = now
 
-      entry_ok = (
-        self.started is not None
-        or ManualTurnCommit.directional_entry_evidence(model, sign, speed)
-        or self.obvious_future_corner(model, sign)
-        or (self.spatial_preview_enabled or preview_used) and credible and raw >= -0.002
-      )
       self.last_gates['path_entry'] = bool(entry_ok)
       self.turn_locked = bool(credible and raw >= 0 and entry_ok
                               and (self.intent_path_acquired or self.frames >= 5))
       self.last_gates['turn_locked'] = self.turn_locked
       if self.started is None:
-        self.reason = 'PATH_DWELL' if credible and entry_ok else 'PHYSICAL_INTENT_DWELL' if (speed <= self.LOW_INTENT_START_SPEED or rolling_ready) else 'WAIT_PATH_OR_SLOWING_APPROACH'
+        self.reason = ('PATH_DWELL' if credible and entry_ok
+                       else self.entry_monitor.reason if self.intersection_entry_gating
+                       else 'PHYSICAL_INTENT_DWELL' if (speed <= self.LOW_INTENT_START_SPEED or rolling_ready)
+                       else 'WAIT_PATH_OR_SLOWING_APPROACH')
       if credible and entry_ok:
         self.last_evidence = now
         if self.evidence_since is None:
@@ -1522,6 +1577,15 @@ class CityTurnIntent:
       else:
         self.evidence_since = None
         self.frames = 0
+      if self.intersection_entry_gating and self.entry_monitor.allow_desire_cue:
+        self.last_evidence = now
+        if speed <= 0.3 and self.started is None:
+          self.stop_armed = True
+          self.intent_origin = 'intersection_entry_verified'
+        elif self.started is None:
+          self.started = now
+          self.started_from_stop = speed <= self.LOW_INTENT_START_SPEED
+          self.intent_origin = 'intersection_entry_verified'
     if self.stop_armed and speed > 0.3 and self.started is None:
       self.started = now
       self.started_from_stop = self.intent_origin != 'physical_rolling_preview'
@@ -1545,6 +1609,10 @@ class CityTurnIntent:
       return False
 
     if self.started is None:
+      return False
+    if self.intersection_entry_gating and not self.entry_monitor.allow_desire_cue:
+      self.phase = 'EXIT' if self.entry_monitor.state == 'EXIT' else 'ARMED'
+      self.reason = self.entry_monitor.reason
       return False
     time_expired = ((self.turn_started is None and self.search_elapsed >= ManualTurnCommit.MAX_SECONDS)
                     or (self.turn_started is not None and now-self.turn_started >= ManualTurnCommit.MAX_SECONDS)
@@ -1602,7 +1670,7 @@ class CityTurnIntent:
             'queue_waiting': self.queue_waiting, 'physical_turn_started': self.physical_turn_started,
             'search_elapsed_s': self.search_elapsed, 'search_distance_m': self.search_distance,
             'active_elapsed_s': self.active_elapsed, 'waiting_elapsed_s': self.waiting_elapsed,
-            'gates': dict(self.last_gates), 'last_event': self.last_event, 'eligibility': dict(authorization or {}),
+            'gates': dict(self.last_gates), 'entry_monitor': self.entry_monitor.diagnostics(), 'last_event': self.last_event, 'eligibility': dict(authorization or {}),
             'authorization_trace': dict(self.authorization_trace), 'limits': {'search_time_s': ManualTurnCommit.MAX_SECONDS,
             'search_distance_m': self.LOW_INTENT_MAX_DISTANCE,
             'rolling_admission_mph': self.ROLLING_INTENT_START_SPEED / CV.MPH_TO_MS,
@@ -1619,8 +1687,10 @@ class CityTurnIntent:
             'turn_time_s': ManualTurnCommit.MAX_SECONDS, 'total_lifetime_s': 2*ManualTurnCommit.MAX_SECONDS}}
 
 
-# Compatibility name; there is one manual city-turn lifecycle implementation.
-ManualTurnEntry = CityTurnIntent
+# Physical owner uses the unified lifecycle. Existing navigation adapter
+# imports CityTurnIntent explicitly; preserve its separate lease semantics.
+from openpilot.selfdrive.controls.lib.unified_city_turn import UnifiedCityTurnIntent
+ManualTurnEntry = UnifiedCityTurnIntent
 
 class NavigationGeometryCommit:
   """Reuse proven turn-shape checks instead of inventing a radius from GPS.

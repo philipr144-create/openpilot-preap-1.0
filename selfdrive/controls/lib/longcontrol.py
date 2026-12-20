@@ -3,6 +3,7 @@ import numpy as np
 from cereal import car
 from opendbc.car.tesla.preap.accel_policy import limit_positive_output_rise
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.scarab_city_turn import scarab_capture_trim_limit
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -93,7 +94,7 @@ def update_preap_feedback(pid, error, speed, target, *, freeze_integrator=False,
   Conditional integration prevents windup; output limits never overwrite the
   stored correction. The generic PID used by lateral/other cars is untouched.
   """
-  positive_trim_limit = float(np.clip(positive_trim_limit, MAX_POSITIVE_TRACKING_TRIM, MAX_HILL_TRACKING_TRIM))
+  positive_trim_limit = float(np.clip(positive_trim_limit, 0.0, MAX_HILL_TRACKING_TRIM))
   pid.speed = speed
   pid.p = (pid.k_p if tracking_gain is None else tracking_gain) * float(error if proportional_error is None else proportional_error)
   pid.d = 0.0
@@ -175,7 +176,7 @@ class LongControl:
     self.grade_ff = 0.0
     self.grade_bias_mps2 = 0.0
 
-  def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None, grade_accel=None):
+  def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None, grade_accel=None, scarab_capture_speed=None):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -207,6 +208,10 @@ class LongControl:
         and CS.vEgo <= cruise_capture_speed + .1):
       positive_trim_limit = float(np.clip(hill_load_accel + .10,
                                          MAX_POSITIVE_TRACKING_TRIM, MAX_HILL_TRACKING_TRIM))
+    if (is_preap and active and not should_stop and not CS.brakePressed
+        and not getattr(CS, 'gasPressed', False) and scarab_capture_speed is not None):
+      positive_trim_limit = min(positive_trim_limit, scarab_capture_trim_limit(
+        a_target, CS.vEgo, scarab_capture_speed, MAX_POSITIVE_TRACKING_TRIM))
     previous_state = self.long_control_state
     if is_preap:
       # Keep PID output bounds in output units. A negative a_target must not

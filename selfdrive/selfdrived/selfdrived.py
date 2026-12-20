@@ -118,6 +118,8 @@ class SelfdriveD:
     self.logged_comm_issue = None
     self.not_running_prev = None
     self.experimental_mode = False
+    self.auto_exp_speed_switch = False
+    self.auto_exp_active = False
     self.personality = self.params.get("LongitudinalPersonality", return_default=True)
     self.recalibrating_seen = False
     self.state_machine = StateMachine()
@@ -547,7 +549,17 @@ class SelfdriveD:
     ss.active = self.active
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
-    ss.experimentalMode = self.experimental_mode
+    if self.auto_exp_speed_switch and self.CP.openpilotLongitudinalControl:
+      # Hysteresis: enter Experimental below 35 mph, return to Normal above 42 mph.
+      v_ego = getattr(CS, "vEgo", 0.0)
+      if v_ego <= 35.0 * 0.44704:
+        self.auto_exp_active = True
+      elif v_ego >= 42.0 * 0.44704:
+        self.auto_exp_active = False
+      ss.experimentalMode = self.auto_exp_active
+    else:
+      self.auto_exp_active = self.experimental_mode
+      ss.experimentalMode = self.experimental_mode
     ss.personality = self.personality
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
@@ -585,6 +597,7 @@ class SelfdriveD:
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
+      self.auto_exp_speed_switch = self.params.get_bool("NAPAutoExpSpeedSwitch")
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
       time.sleep(0.1)
 

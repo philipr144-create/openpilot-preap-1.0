@@ -162,6 +162,7 @@ class Car:
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.experimental_mode = self.params.get_bool("ExperimentalMode")
+    self.low_speed_handoff = self.params.get_bool("NAPLowSpeedHandoff")
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
@@ -173,6 +174,10 @@ class Car:
     can_list = can_capnp_to_list(can_strs)
 
     # Update carState from CAN
+    if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and self.CP.openpilotLongitudinalControl
+        and not self.CP.pcmCruise):
+      self.CI.CS.engagement.set_model_cruise(self.experimental_mode)
+      self.CI.CS.engagement.low_speed_handoff = getattr(self, 'low_speed_handoff', False)
     CS = self.CI.update(can_list)
 
     # Update radar tracks from CAN
@@ -319,6 +324,7 @@ class Car:
     except Exception:
       pass
     while not evt.is_set():
+      self.low_speed_handoff = self.params.get_bool("NAPLowSpeedHandoff")
       self.is_metric = self.params.get_bool("IsMetric")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       if speech is not None:

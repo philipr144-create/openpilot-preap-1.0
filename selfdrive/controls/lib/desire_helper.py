@@ -2,7 +2,7 @@ import json
 import time
 import math
 
-from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnEntry
+from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnIntent as ManualTurnEntry
 from openpilot.selfdrive.controls.lib.turn_context import driver_braking, city_turns_enabled
 
 from cereal import log
@@ -162,7 +162,7 @@ class DesireHelper:
                   and (self.manual_entry.started is not None or self.manual_entry.stop_armed) and not self.manual_entry.blocked
                   and accepted in (1, 2) and (one_blinker or turn_in_progress)
                   and (((accepted == 1) == bool(carstate.leftBlinker)) or turn_in_progress)
-                  and (manual_turn_request_valid is True or turn_in_progress)
+                  and manual_turn_request_valid is True
                   and (not controller_changed or turn_in_progress)
                   and type(physical_direction) is int and physical_direction in (0, accepted))
       if retained:
@@ -170,11 +170,11 @@ class DesireHelper:
       self.manual_turn_direction = direction if classified or retained else 0
       self.manual_turn_gates = {
         'city_turns_enabled': bool(self.manual_turns_enabled), 'inputs_valid': bool(inputs_valid),
-        'lateral_active': bool(lateral_active), 'single_blinker': bool(one_blinker or turn_in_progress),
+        'lateral_active': bool(lateral_active), 'single_blinker': bool(one_blinker),
         'direction_authorized': classified or retained,
-        'request_fresh_for_retention': classified or manual_turn_request_valid is True or turn_in_progress,
+        'request_fresh_for_retention': manual_turn_request_valid is True,
         'request_controller_unchanged': not controller_changed or turn_in_progress,
-        'matching_blinker': bool(((direction == 1) == bool(carstate.leftBlinker)) or turn_in_progress),
+        'matching_blinker': bool((direction == 1) == bool(carstate.leftBlinker)),
         'no_driver_override': not carstate.steeringPressed and not getattr(carstate, 'steeringDisengage', False),
         'can_valid': bool(getattr(carstate, 'canValid', False)),
         'drive_gear': str(carstate.gearShifter) in ('drive', 'low', 'sport', 'eco'),
@@ -188,8 +188,9 @@ class DesireHelper:
         model, direction, max(0.0, v_ego), authorized, now,
         transient_unavailable=not inputs_valid, actual_curvature=actual_curvature, stationary_wait=stationary_wait,
         driver_assisting=(carstate.steeringPressed and not getattr(carstate, "steeringDisengage", False)
-                          and inputs_valid and lateral_active and one_blinker
-                          and direction in (1, 2)))
+                          and direction in (1, 2)
+                          and all(v for k, v in self.manual_turn_gates.items() if k != 'no_driver_override')),
+        steering_disengage=bool(getattr(carstate, "steeringDisengage", False)))
       if (self.manual_entry.started is not None or self.manual_entry.stop_armed or self.manual_entry.turn_locked) and classified:
         self.accepted_request_controller = (manual_turn_request_controller
                                             if type(manual_turn_request_controller) is str and manual_turn_request_controller else None)

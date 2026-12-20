@@ -1,9 +1,11 @@
-"""Fresh physical-turn instruction renewal for creeping/waiting maneuvers.
+"""Fresh physical-turn instruction renewal for rolling and stopped approaches.
 
 This only renews a model desire before the 5.0 s desire buffer expires or on
 low-speed rollout. It grants no curvature or actuator authority.
 """
 import math
+
+from openpilot.selfdrive.controls.lib.scarab_city_turn import ROLLING_ENTRY_SPEED_MPS
 
 
 class TurnInstructionRefresh:
@@ -43,7 +45,13 @@ class TurnInstructionRefresh:
     entered = (actively_turning or phase == 'TURN') if physical_turn_started is None else physical_turn_started
     if entered or phase in ('EXIT', 'HANDOFF', 'COMPLETE', 'CANCELLED'):
       self.turn_started = True
-    if self.turn_started or phase not in ('ARMED', 'TURN'):
+    # Scarab can already be conditioning on a classified rolling request
+    # while the shared plan still lacks geometry. Keep the original pulse
+    # clock across acquisition. A candidate never authorizes steering.
+    rolling = (phase == 'CANDIDATE' and physical_turn_started is False
+               and valid is True and not waiting and not actively_turning
+               and 0.3 < speed <= ROLLING_ENTRY_SPEED_MPS)
+    if self.turn_started or (not rolling and phase not in ('ARMED', 'TURN')):
       self.minimum = self.last_time = self.last_pulse_time = self.rollout_since = None
       return False
     if not all(math.isfinite(x) for x in (speed, now)):

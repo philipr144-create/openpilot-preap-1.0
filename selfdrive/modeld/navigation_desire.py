@@ -530,7 +530,7 @@ class NavigationDesire:
           except OSError:
             self.city_turn_boot_id = None
         trace['boot_id'] = self.city_turn_boot_id
-        trace['implementation'] = 'navigation-city-turn-v6-candidate'
+        trace.setdefault('implementation', 'scarab-unified-city-turn-v1')
         trace['city_turn_plan'] = self.decision.get('city_turn_plan')
         trace.update(producer_mono=self.decision.get('received_mono'),
                      inference_frame=self.decision.get('frame_id'), evaluated=self.decision.get('model_evaluated'),

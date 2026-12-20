@@ -113,11 +113,19 @@ class CityTurnPlan:
     if intent.blocked and intent.phase!='COMPLETE':
       self.clear()
       return dict(empty,phase='ABORT',reason=intent.reason)
+    unified = owner == 'driver' and callable(getattr(intent,'execution_contract',None))
+    if unified and self.identity is not None and self.identity != intent.maneuver_id:
+      self.clear()
+      return dict(empty,reason='OWNER_MANEUVER_CHANGED')
     if self.identity is None:
       # Do not invent an acquired turn merely because a lamp is active.
       if intent.phase in ('IDLE','WAIT','COMPLETE','CANCELLED'):
         return empty
-      self.sequence+=1;self.identity=self.sequence;self.direction=direction;self.controller=controller
+      self.sequence+=1
+      self.identity=intent.maneuver_id if unified else self.sequence
+      if type(self.identity) is not int:
+        self.clear();return empty
+      self.direction=direction;self.controller=controller
     profile=path_constraints(model.position.x,model.position.y)
     credible=(intent.last_gates.get('path_credible') is True
               and (intent.intent_path_acquired or intent.turn_locked))
@@ -139,6 +147,9 @@ class CityTurnPlan:
       if self.complete_since is None:
         self.complete_since=now
       phase='HANDOFF' if now-self.complete_since<=self.HANDOFF_SECONDS else 'COMPLETE'
+    elif unified:
+      phase={'WAITING':'WAITING','ENTRY':'APPROACH','TURN':'TURN','EXIT':'EXIT',
+             'APPROACH':'APPROACH' if credible and intent.turn_locked else 'ACQUIRE'}.get(intent.state,'ACQUIRE')
     elif intent.queue_waiting or intent.stop_armed and cs.vEgo<=.3:
       phase='WAITING'
     elif intent.phase=='EXIT':
@@ -155,6 +166,8 @@ class CityTurnPlan:
     # remain in the ordinary planner; there is no guessed zero-speed fallback.
     usable=(phase in ('APPROACH','TURN','EXIT','WAITING')
             and (credible or held) and profile is not None)
+    if unified and intent.state=='APPROACH' and not intent.turn_locked:
+      usable=False
     self.last_phase=phase
     result = dict(empty,id=self.identity,phase=phase,direction=direction,owner=owner,
                 owner_key=request['key'] if owner=='navigation' else None,
@@ -163,10 +176,15 @@ class CityTurnPlan:
                 geometry_status=geometry_status,
                 geometry_age_s=(round(now-self.last_geometry_time,6) if held else 0. if usable else None),
                 measured_heading_deg=round(math.degrees(intent.heading),3))
+    if unified:
+      # Compact owner contract; consumers still pair plan/frame and independently
+      # check health, signal, speed, geometry and driver override.
+      result['conditioning']=bool(intent.cue_allowed)
+      result['execution']=dict(intent.execution_contract(), controller=controller)
     # Short speed preparation belongs to the SAME authorized maneuver. It is
     # not a geometric corner target and never authorizes steering or launch.
     if (getattr(intent,'spatial_preview_enabled',False) and phase=='ACQUIRE'
-        and intent.intent_origin=='physical_rolling_preview' and intent.started is not None
+        and getattr(intent, 'intent_origin', None)=='physical_rolling_preview' and intent.started is not None
         and not intent.intent_path_acquired and not intent.queue_waiting
         and 5*.44704 < cs.vEgo <= 26*.44704
         and finite(intent.rolling_preview_entry_speed)
@@ -182,7 +200,7 @@ class CityTurnPlan:
 def paired_turn_plan(decision, model, now):
   """Strict consumer boundary; the model decision's own pairing is also needed."""
   p=decision.get('city_turn_plan') if isinstance(decision,dict) else None
-  if (not isinstance(p,dict) or p.get('version')!=1 or type(p.get('id')) is not int
+  if (not isinstance(p,dict) or type(p.get('version')) is not int or p['version']!=1 or type(p.get('id')) is not int
       or type(p.get('direction')) is not int or p['direction'] not in (1,2)
       or p.get('phase') not in ('ACQUIRE','WAITING','APPROACH','TURN','EXIT','HANDOFF','COMPLETE')
       or not finite(p.get('producer_mono')) or not finite(now)
