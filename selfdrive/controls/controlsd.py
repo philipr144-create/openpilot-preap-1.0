@@ -18,6 +18,7 @@ from openpilot.selfdrive.controls.lib.lane_position_coordinator import LanePosit
 from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit, NavigationTurnCommit
 from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
 from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
+from openpilot.selfdrive.controls.lib.low_speed_path_fallback import LowSpeedPathFallback
 from openpilot.selfdrive.controls.lib.rolling_entry_shadow import RollingEntryShadow
 from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
@@ -152,6 +153,7 @@ class Controls:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
 
+    self.low_speed_path_fallback = LowSpeedPathFallback()
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
@@ -316,6 +318,20 @@ class Controls:
 
 
     one_blinker = CS.leftBlinker != CS.rightBlinker
+
+    # Low-speed visual path fallback when model action lags behind modelV2.position
+    # on sharp signaled/unmarked turns (2.2-12 mph). All downstream limits apply.
+    new_desired_curvature = self.low_speed_path_fallback.update(
+      new_desired_curvature,
+      CS.vEgo,
+      model_v2,
+      CS.leftBlinker,
+      CS.rightBlinker,
+      CC.latActive,
+      CS.steeringPressed or getattr(CS, "steeringDisengage", False),
+      dt=DT_CTRL,
+      enabled=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
+    )
 
     decision = getattr(self.navigation_turn_commit, 'decision', None)
     ctrl_now = time.monotonic()
