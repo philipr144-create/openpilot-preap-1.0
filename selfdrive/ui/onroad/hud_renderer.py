@@ -137,7 +137,7 @@ class HudRenderer(Widget):
     self._font_bold = gui_app.font(FontWeight.BOLD)
     self._font_medium = gui_app.font(FontWeight.MEDIUM)
     self._exp_button = ExpButton(UI_CONFIG.button_size, UI_CONFIG.wheel_icon_size)
-    self.follow_dist = 3
+    self.follow_dist = 4
     self.personality = 1
     self._last_param_check_frame = 0
     self._ignore_param_reads_until = 0
@@ -385,9 +385,10 @@ class HudRenderer(Widget):
       control = sm['carControl'] if control_fresh else None
       car_state = sm['carState']
       now = time.monotonic()
-      decision = self._read_nav_file(
-        '/dev/shm/nap_navigation_decision.json', now, 'received_mono', .6
-      ) or {}
+      if now - getattr(self, '_hud_nav_read_t', -1e9) >= 0.2:
+        self._hud_nav_read_t = now
+        self._hud_nav_cached = self._read_nav_file('/dev/shm/nap_navigation_decision.json', now, 'received_mono', .6) or {}
+      decision = getattr(self, '_hud_nav_cached', {})
 
       source = str(plan.longitudinalPlanSource) if plan is not None else 'cruise'
       should_stop = bool(plan.shouldStop) if plan is not None else False
@@ -426,26 +427,17 @@ class HudRenderer(Widget):
         lead_distance=self._intent_lead,
       )
       self._intent_target_label = 'PLAN'
-      from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled, guidance
-      if _params is not None and coordination_enabled(_params) and control_fresh and plan_fresh:
-        from openpilot.selfdrive.controls.lib.curve_comfort import read_curve_comfort
-        if now-getattr(self, '_turn_comfort_read', -1e9) >= .5:
-          self._turn_comfort = read_curve_comfort()
-          self._turn_comfort_read = now
-        feedback = guidance(decision, sm['modelV2'], now,
-          lateral_accel=self._turn_comfort.corner_lateral_accel, decel=self._turn_comfort.corner_max_decel,
-          long_active=bool(control.longActive), gas=bool(car_state.gasPressed),
-          brake=bool(car_state.brakePressed or getattr(car_state,'brake',0.)>0.),
-          steering=bool(car_state.steeringPressed), should_stop=should_stop)
-        if feedback is not None:
-          self._intent_detail, turn_ceiling = feedback
-          self._intent_target = turn_ceiling*speed_conversion if turn_ceiling is not None else None
-          self._intent_target_label = 'TURN MAX'
       self._intent_accel = accel
-      from openpilot.selfdrive.controls.lib.turn_context import city_turns_enabled
-      from openpilot.selfdrive.controls.lib.city_turn_policy import driver_feedback
-      if _params is not None and city_turns_enabled(_params):
-        status = self._read_nav_file('/dev/shm/nap_turn_longitudinal.json',now,'producer_mono',.15) or {}
+      if now - getattr(self, '_hud_city_pref_t', -1e9) >= 1.0:
+        self._hud_city_pref_t = now
+        from openpilot.selfdrive.controls.lib.turn_context import city_turns_enabled
+        self._hud_city_enabled = bool(_params is not None and city_turns_enabled(_params))
+      if getattr(self, '_hud_city_enabled', False):
+        from openpilot.selfdrive.controls.lib.city_turn_policy import driver_feedback
+        if now - getattr(self, '_hud_turn_long_t', -1e9) >= 0.1:
+          self._hud_turn_long_t = now
+          self._hud_turn_long = self._read_nav_file('/dev/shm/nap_turn_longitudinal.json', now, 'producer_mono', .15) or {}
+        status = getattr(self, '_hud_turn_long', {})
         city_status = driver_feedback(car_state,control,sm['modelV2'],decision,status,now,
           city_enabled=True,valid=bool(control_fresh and plan_fresh),should_stop=should_stop)
         if city_status is not None:

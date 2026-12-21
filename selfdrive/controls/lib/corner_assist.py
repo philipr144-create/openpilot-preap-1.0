@@ -75,9 +75,9 @@ class CornerAssist:
       if not hasattr(self, 'params'):
         from openpilot.common.params import Params
         self.params = Params()
+      # City Turns replaces the old city-corner/propulsion enable split.
+      self.config['corner_assist'] = city_turns_enabled(self.params)
       self.last_config = now
-    # City Turns replaces the old city-corner/propulsion enable split.
-    self.config['corner_assist'] = city_turns_enabled(self.params)
 
   def update(self, base, speed, curvature, coast, active, now, cruise_speed=None, target_override=None):
     """City-speed experiment, with limited additional deceleration and jerk.

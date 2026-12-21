@@ -4,8 +4,7 @@ import math
 from openpilot.selfdrive.controls.lib.curve_comfort import comfort_for_personality, read_curve_comfort, road_curve_speed
 import time
 import numpy as np
-from openpilot.selfdrive.controls.lib.predictive_grade_assist import PredictiveGradeAssist, FileGradeToggle
-from openpilot.selfdrive.controls.lib.grade_diagnostics import GradeDiagnostics
+from openpilot.selfdrive.controls.lib.predictive_grade_assist import PredictiveGradeAssist
 from openpilot.selfdrive.controls.lib.grade_forecast import assess_grade_forecast
 
 import cereal.messaging as messaging
@@ -584,7 +583,7 @@ class LongitudinalPlanner:
     self.nap_moving_engagement = self._params.get_bool("NAPMovingEngagement") if self._is_preap else False
     self.nap_navigation_maneuvers = self._params.get_bool("NAPNavigationManeuvers") if self._is_preap else False
     self.nap_map_driving_assist = self._params.get_bool("NAPMapDrivingAssist") if self._is_preap else False
-    self.nap_turn_propulsion_assist = self._params.get_bool("NAPTurnPropulsionAssist") if self._is_preap else False
+    self.nap_turn_propulsion_assist = False
     self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist") if self._is_preap else False
     self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade") if self._is_preap else False
     self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits") if self._is_preap else False
@@ -605,11 +604,9 @@ class LongitudinalPlanner:
     self._held_curve_target = None
     self._prev_abs_steer_deg = 0.0
     self.output_a_target = 0.0
-    # NAP_PREDICTIVE_GRADE_V9E: disabled by default.
+    # NAP_PREDICTIVE_GRADE: unified single hill-assist owner (NAPPredictiveGrade).
     self.nap_v9e_grade = PredictiveGradeAssist(dt=self.dt)
-    self.nap_v9e_toggle = FileGradeToggle(dt=self.dt)
     self.nap_grade_applied_last = 0.0
-    self.nap_grade_diagnostics = GradeDiagnostics()
     self.phantom_brake_counter = 0
     self.output_should_stop = False
     self.handoff_request = 0.0
@@ -889,7 +886,7 @@ class LongitudinalPlanner:
       self.nap_moving_engagement = self._params.get_bool("NAPMovingEngagement")
       self.nap_navigation_maneuvers = self._params.get_bool("NAPNavigationManeuvers")
       self.nap_map_driving_assist = self._params.get_bool("NAPMapDrivingAssist")
-      self.nap_turn_propulsion_assist = self._params.get_bool("NAPTurnPropulsionAssist")
+      self.nap_turn_propulsion_assist = False
       self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist")
       self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade")
       self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits")
@@ -897,6 +894,8 @@ class LongitudinalPlanner:
       if self._is_preap:
         from opendbc.car.tesla.preap.lead_closing_assist import read_lead_closing_assist
         self.lead_closing_assist_enabled = read_lead_closing_assist()
+      self._cached_mapped_stop = mapped_stop_setting_enabled()
+      self._cached_normal_model_stop = normal_model_stop_enabled()
 
     if len(sm['carControl'].orientationNED) == 3:
       accel_coast = get_coast_accel(sm['carControl'].orientationNED[1])
@@ -932,12 +931,13 @@ class LongitudinalPlanner:
         accel_max, personality, self.dt, speed=v_ego,
         reset=reset_state or sm['carState'].gasPressed or sm['carState'].standstill
         or not self.nap_adaptive_accel)
+    cs_brake = bool(getattr(sm['carState'], 'brakePressed', False) or (self._is_preap and getattr(sm['carState'], 'brake', 0.0) > 0.0))
     lead_constraints = None
     if self._is_preap:
       lead_constraints = self.lead_recovery_guard.update(
         (sm['radarState'].leadOne, sm['radarState'].leadTwo), sm['modelV2'].leadsV3, v_ego,
         enabled=self.nap_adaptive_accel and not reset_state
-                and not sm['carState'].gasPressed and not sm['carState'].brakePressed,
+                and not sm['carState'].gasPressed and not cs_brake,
         valid=sm.all_checks(service_list=['modelV2', 'radarState', 'carState']),
         now=sm.logMonoTime['radarState']/1e9,
         time_gap=get_T_FOLLOW(personality, self.nap_follow_dist),
@@ -1031,7 +1031,6 @@ class LongitudinalPlanner:
     # 0.025 per frame (at 20Hz) = 0.5 m/s^2 per second.
     if not reset_state and accel_clip[1] > self.prev_accel_clip[1]:
       accel_clip[1] = min(accel_clip[1], self.prev_accel_clip[1] + 0.025)
-    self.prev_accel_clip = list(accel_clip)
 
     if reset_state:
       self.v_desired_filter.x = v_ego
@@ -1055,7 +1054,7 @@ class LongitudinalPlanner:
     if self._is_preap:
       map_cap, map_should_stop = self.map_stop.update(
         read_snapshot(NAV_SNAPSHOT), read_snapshot("/dev/shm/nap_brake_resume.json"),
-        enabled=self.nap_map_driving_assist and mapped_stop_setting_enabled(), active=not reset_state,
+        enabled=self.nap_map_driving_assist and getattr(self, '_cached_mapped_stop', mapped_stop_setting_enabled()), active=not reset_state,
         inputs_valid=sm.all_checks(service_list=["carState", "controlsState", "selfdriveState"]),
         v_ego=v_ego, gas=sm["carState"].gasPressed, now=time.monotonic())
       if map_cap is not None:
@@ -1102,7 +1101,7 @@ class LongitudinalPlanner:
       model_curve = self.road_curve_guard.update(
         sm['modelV2'], v_ego, eff_comfort,
         enabled=self._is_preap and self.nap_map_driving_assist and not reset_state
-                and not sm['carState'].gasPressed and not sm['carState'].brakePressed,
+                and not sm['carState'].gasPressed and not cs_brake,
         valid=sm.all_checks(service_list=['modelV2', 'carState']),
         model_time=sm.logMonoTime['modelV2']/1e9, now=time.monotonic())
       road_speed_profile = None
@@ -1137,7 +1136,7 @@ class LongitudinalPlanner:
               model_curve, mapped_curves, positions.tolist(), v_ego, driver_cruise_speed,
               eff_comfort, self.CP.longitudinalActuatorDelay, map_diagnostic)
             abs_steer = abs(float(getattr(sm['carState'], 'steeringAngleDeg', 0.0)))
-            if sm['carState'].gasPressed or sm['carState'].brakePressed:
+            if sm['carState'].gasPressed or cs_brake:
               self._held_curve_target = None
             elif road_speed_profile is not None:
               raw_min = min(road_speed_profile)
@@ -1201,7 +1200,7 @@ class LongitudinalPlanner:
         model=model, v_ego=float(v_ego), driver_cruise=float(driver_cruise_speed),
         left_blinker=bool(cs.leftBlinker), right_blinker=bool(cs.rightBlinker),
         actual_curvature=float(sm['controlsState'].curvature),
-        gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed),
+        gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed or getattr(cs, 'brake', 0.0) > 0.0),
         now=turn_now, turn_authorized=turn_valid)
       if turn_speed_cap is not None:
         v_cruise = min(v_cruise, turn_speed_cap)
@@ -1261,7 +1260,7 @@ class LongitudinalPlanner:
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     normal_stop_active = self.normal_model_stop.update(
       sm['modelV2'], v_ego, enabled=self._is_preap
-      and not sm['selfdriveState'].experimentalMode and normal_model_stop_enabled(),
+      and not sm['selfdriveState'].experimentalMode and getattr(self, '_cached_normal_model_stop', normal_model_stop_enabled()),
       valid=sm.all_checks(service_list=['modelV2', 'carState']),
       reset=reset_state or sm['carState'].gasPressed)
 
@@ -1368,7 +1367,7 @@ class LongitudinalPlanner:
       cs, model = sm['carState'], sm['modelV2']
       capture = (valid_action and self.propulsion_allowed and not reset_state
                  and not planning_has_lead and not self.output_should_stop
-                 and not cs.gasPressed and not cs.brakePressed
+                 and not cs.gasPressed and not cs_brake
                  and not cs.leftBlinker and not cs.rightBlinker
                  and v_ego >= 5.0 and abs(v_cruise - v_ego) <= 1.0
                  and abs(model.action.desiredCurvature) <= 0.005
@@ -1429,8 +1428,7 @@ class LongitudinalPlanner:
       turn_in_progress = bool(self.nap_turn_propulsion_assist and v_ego < 8.0
                               and (abs(steer_angle_deg) >= 20.0 or actual >= 0.005))
       turn_active = measured_turn or launch_turn or turn_in_progress
-      from openpilot.selfdrive.controls.lib.turn_coordination import enabled as coordination_enabled
-      use_coordination = coordination_enabled(self._params)
+      use_coordination = False
       selected_propulsion = self.coordinated_turn_propulsion if use_coordination else self.turn_propulsion
       if use_coordination != getattr(self, '_previous_coordination', False):
         self.turn_propulsion.reset('MODE_CHANGED')
@@ -1518,11 +1516,11 @@ class LongitudinalPlanner:
     # Hill support is one bounded REQUEST before the common final handoff.
     # It cannot bypass the smoothing used by leads, curves and cruise.
     grade_base_accel = float(output_a_target)
-    grade_enabled = self._is_preap and (self.nap_predictive_grade or self.nap_v9e_toggle.read())
+    grade_enabled = self._is_preap and self.nap_predictive_grade
     grade_forecast = None
     if grade_enabled:
       grade_forecast = assess_grade_forecast(sm['modelV2'], v_ego)
-      grade_intent = assess_model_intent(sm['modelV2'], v_ego, output_a_target_e2e, grade_forecast.forecast)
+      grade_intent = model_intent if (grade_forecast.forecast == forecast) else assess_model_intent(sm['modelV2'], v_ego, output_a_target_e2e, grade_forecast.forecast)
       radar = sm['radarState']
       grade_upper_accel = float(accel_clip[1])
       for limit in (corner_accel_limit,):
@@ -1553,7 +1551,7 @@ class LongitudinalPlanner:
         corner_braking=bool(corner_braking),
         force_decel=bool(sm['controlsState'].forceDecel),
         gas_pressed=bool(sm['carState'].gasPressed),
-        brake_pressed=bool(sm['carState'].brakePressed),
+        brake_pressed=bool(cs_brake),
         leads=(radar.leadOne, radar.leadTwo),
         inputs_valid=sm.all_checks(service_list=['carState', 'modelV2', 'radarState']),
         forecast_valid=grade_forecast.forecast.valid,
@@ -1577,7 +1575,7 @@ class LongitudinalPlanner:
       has_lead = planning_has_lead
       handoff_active = (self.nap_adaptive_accel and not reset_state
                         and not sm['carState'].gasPressed
-                        and not getattr(sm['carState'], 'brakePressed', False))
+                        and not cs_brake)
       # Observe the requested pedal mode even while the driver's foot keeps
       # longActive false. A later gas override does not create a new stalk edge.
       self.moving_engagement.update(
@@ -1677,12 +1675,6 @@ class LongitudinalPlanner:
       max(0.,self.output_a_target-grade_base_accel))
     if self.nap_grade_applied_last > 0.:
       self.propulsion_allowed = True
-    self.nap_grade_diagnostics.publish(
-      self.nap_v9e_grade, assist_enabled=grade_enabled, base=grade_base_accel,
-      added=self.nap_grade_applied_last,
-      final=self.output_a_target, speed=v_ego, target=v_cruise, mpc=output_a_target_mpc,
-      model=output_a_target_e2e, throttle=throttle_prob, propulsion=self.propulsion_allowed,
-      recovery_reason=self.normal_propulsion.reason, handoff=self.handoff_reason, personality=personality, forecast=grade_forecast)
     self.prev_accel_clip = accel_clip
     if self._is_preap and not reset_state and self._frame % 20 == 0:
       cloudlog.info('NAP long speed=%.2f driver=%.2f effective=%.2f map=%s curve=%.2f model=%.3f mpc=%.3f support=%.3f output=%.3f source=%s state=%s frames=%d throttle=%.3f raw_allow=%d prop=%d cap=%.3f turncap=%.3f model_stop=%d mpc_stop=%d final_stop=%d long_off=%d corner=%s request=%.3f handoff=%s long_active=%d gas=%d brake=%d signal=%d steer=%.2f corner_target=%s weight=%.2f aego=%.3f experimental=%d personality=%d forecast_stop=%d preview=%s recovery=%d recovery_reason=%s map_reason=%s map_status=%s map_source=%s turn_phase=%s turn_owner=%s turn_ceiling=%s model_intent=%s road_curve=%s road_curve_cap=%s lead_guard=%s lead_continuity=%s lead_residual=%.2f map_rejected=%s map_retained=%s map_preview=%s maneuver_kind=%s maneuver_phase=%s unified=12',

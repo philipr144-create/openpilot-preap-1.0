@@ -132,8 +132,6 @@ class NAPLayoutMici(NavScroller):
     test_radar_btn.set_enabled(ui_state.is_offroad)
 
     # ── iBooster (locked off) ────────────────────────
-    ibooster_enabled = BigParamControl("ibooster enabled", NAPParamKeys.IBOOSTER_ENABLED)
-    ibooster_enabled.set_enabled(False)
 
     # ── Advanced (locked on) ─────────────────────────
     force_pre_ap = BigParamControl("force pre-ap mode", NAPParamKeys.FORCE_PRE_AP)

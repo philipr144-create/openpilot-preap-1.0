@@ -292,7 +292,7 @@ def main(demo=False):
   last_manual_model = None
   last_manual_model_time = -float("inf")
   nav_desire = NavigationDesire()
-  previous_nav_owner = True
+  previous_nav_owner = False
   manual_rearm = False
   previous_nav_indicator = False
   nav_cleanup_guard = 0
@@ -336,15 +336,7 @@ def main(demo=False):
     sm.update(0)
     DH.refresh_city_turns(time.monotonic())
 
-    coordination_now = time.monotonic()
-    if coordination_now-coordination_last_read >= .1:
-      incoming_coordination = (CP.carFingerprint == "TESLA_MODEL_S_PREAP" and coordination_enabled(params))
-      if incoming_coordination != coordination_active:
-        DH.manual_entry.suspend('COORDINATION_MODE_CHANGED')
-        nav_desire.city_bridge.intent.suspend('COORDINATION_MODE_CHANGED')
-        city_turn_plan.clear()
-      coordination_active = incoming_coordination
-      coordination_last_read = coordination_now
+    coordination_active = False
     DH.manual_entry.spatial_preview_enabled = coordination_active
     nav_desire.city_bridge.intent.spatial_preview_enabled = coordination_active
     driver_desire = DH.desire
@@ -567,13 +559,13 @@ def main(demo=False):
                                       manual_turn_continuing=DH.manual_entry.started is not None,
                                       manual_turn_phase=DH.manual_entry.phase,
                                       manual_turn_reason=DH.manual_entry.reason,
-                                      city_turn_diagnostics=shared_intent.diagnostics(time.monotonic(), DH.manual_turn_gates),
+                                      city_turn_diagnostics=(shared_diag := shared_intent.diagnostics(time.monotonic(), DH.manual_turn_gates)),
                                       city_turn_plan=shared_turn)
     nav_desire.publish_diagnostics()
     # Persist exact lifecycle transitions in ordinary rlogs, including cases
     # where a passive server reader misses a short-lived sidecar frame.
     try:
-      turn_trace = shared_intent.diagnostics(time.monotonic(), DH.manual_turn_gates)
+      turn_trace = dict(shared_diag)
       turn_trace['city_turn_plan'] = shared_turn
       turn_trace.update(inference_frame=int(meta_main.frame_id), final_desire=selected_name,
                         source=selection_source, owner=signal_owner, evaluated=model_output is not None)

@@ -442,6 +442,8 @@ class UnifiedTurnExecutor:
            and not getattr(cs,'steerFaultTemporary',False) and not getattr(cs,'steerFaultPermanent',False))
     if cs.steeringPressed or getattr(cs,'steeringDisengage',False):
       self.revoked_identity=ident or self.identity
+    elif ident is None:
+      self.revoked_identity=None
     if not valid or ident==self.revoked_identity:
       # Invalid data drops the correction immediately. Do not infer turns
       # from a lamp or broaden frame pairing to accommodate a stale producer.

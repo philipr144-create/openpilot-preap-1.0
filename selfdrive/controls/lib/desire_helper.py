@@ -2,7 +2,7 @@ import json
 import time
 import math
 
-from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnIntent as ManualTurnEntry
+from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnIntent as ManualTurnEntry, STOP_FILTER_RESIDUAL_MPS
 from openpilot.selfdrive.controls.lib.turn_context import driver_braking, city_turns_enabled
 
 from cereal import log
@@ -187,7 +187,7 @@ class DesireHelper:
         'blindspot_clear': not (carstate.leftBlindspot if direction == 1 else carstate.rightBlindspot),
       }
       authorized = all(self.manual_turn_gates.values())
-      stationary_wait = (not lateral_active and 0 <= v_ego <= .3
+      stationary_wait = (not lateral_active and 0 <= v_ego <= STOP_FILTER_RESIDUAL_MPS
                          and not self.manual_entry.physical_turn_started
                          and all(v for k, v in self.manual_turn_gates.items() if k != 'lateral_active'))
       self.manual_turn_command_active = self.manual_entry.update(
@@ -209,7 +209,7 @@ class DesireHelper:
         'reason': ('REQUEST_CONTROLLER_CHANGED' if controller_changed else 'ACCEPTED_TURN_SAME_SIGNAL'
                    if retained else 'FRESH_CLASSIFICATION' if classified else 'NO_CLASSIFIED_DIRECTION'),
       }
-      self.manual_turn_cancelled = self.manual_entry.blocked
+      self.manual_turn_cancelled = self.manual_entry.blocked and self.manual_entry.state != 'COMPLETE'
       if self.manual_turn_command_active:
         self.desire = log.Desire.turnLeft if direction == 1 else log.Desire.turnRight
       return

@@ -8,8 +8,6 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import DialogResult
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.nap.grade_toggle_ui import (read_grade_enabled, write_grade_enabled,
-  read_grade_diagnostics, write_grade_diagnostics, grade_diagnostic_description)
 
 from openpilot.selfdrive.ui.onroad.visual_theme import read_settings, write_setting
 
@@ -106,31 +104,14 @@ class TogglesLayout(Widget):
       icon="speed_limit.png"
     )
 
-    self._pitch_assist_setting = multiple_button_item(
-      lambda: tr("Pitch Hill Assist"),
-      lambda: tr("OFF disables grade compensation. MONITOR records grade estimates without changing acceleration. ON requires pitch-sign validation and open-road conditions."),
-      buttons=[lambda: tr("OFF"), lambda: tr("MONITOR"), lambda: tr("ON")],
-      button_width=235,
-      callback=self._set_pitch_assist_mode,
-      selected_index=self._read_pitch_assist_mode(),
-      icon="speed_limit.png"
-    )
-    # NAP_V9E_PREDICTIVE_GRADE_UI_V1: same file-backed state as the V9e controller/CLI.
+    # Single unified Hill / Grade Assist owner backed by NAPPredictiveGrade.
     self._predictive_grade_setting = toggle_item(
-      lambda: tr("Predictive Hill Assist (V10)"),
-      tr("Model hill preview and sustained speed support from 20 to 80 mph. "
-         "Support tapers above 65 mph; leads, curves and stops retain priority. "
-         "Can be enabled or disabled during a trip; existing validity checks and acceleration ramp remain active."),
-      read_grade_enabled(),
+      lambda: tr("Hill / Predictive Grade Assist"),
+      lambda: tr("Unified model hill preview and calibrated grade compensation for smooth uphill and downhill speed holding. Leads, curves, and stops always retain priority."),
+      self._params.get_bool("NAPPredictiveGrade"),
       callback=self._set_predictive_grade_assist,
       icon="speed_limit.png",
     )
-
-    self._grade_diag_frames = 0
-    self._grade_diagnostics_setting = toggle_item(
-      lambda: tr("Pitch / Speed Diagnostics"),
-      grade_diagnostic_description(), read_grade_diagnostics(),
-      callback=self._set_grade_diagnostics, icon="speed_limit.png")
 
     visuals = read_settings()
     self._visual_theme = multiple_button_item(
@@ -178,9 +159,7 @@ class TogglesLayout(Widget):
       # insert longitudinal personality after NDOG toggle
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
-        self._toggles["NAPPitchAssistMode"] = self._pitch_assist_setting
-        self._toggles["NAPPredictiveGradeAssist"] = self._predictive_grade_setting
-        self._toggles["NAPGradeDiagnostics"] = self._grade_diagnostics_setting
+        self._toggles["NAPPredictiveGrade"] = self._predictive_grade_setting
 
     self._toggles.update(NAPVisualTheme=self._visual_theme, NAPVisualWider=self._visual_wider,
                          NAPVisualLeads=self._visual_leads)
@@ -190,9 +169,6 @@ class TogglesLayout(Widget):
     ui_state.add_engaged_transition_callback(self._update_toggles)
 
   def _update_state(self):
-    self._grade_diag_frames += 1
-    if self._grade_diag_frames % 20 == 0:
-      self._grade_diagnostics_setting.set_description(grade_diagnostic_description())
     if ui_state.sm.updated["selfdriveState"]:
       personality = PERSONALITY_TO_INT[ui_state.sm["selfdriveState"].personality]
       if personality != ui_state.personality and ui_state.started:
@@ -207,11 +183,6 @@ class TogglesLayout(Widget):
   def _update_toggles(self):
     ui_state.update_params()
     self._refresh_visuals()
-    diag_on = read_grade_diagnostics()
-    self._grade_diagnostics_setting.action_item.set_state(diag_on)
-    self._grade_diagnostics_setting.action_item.set_enabled(not ui_state.started or diag_on)
-    self._grade_diagnostics_setting.set_description(grade_diagnostic_description())
-
     e2e_description = tr(
       "openpilot defaults to driving in chill mode. Experimental mode enables alpha-level features that aren't ready for chill mode. " +
       "Experimental features are listed below:<br>" +
@@ -252,12 +223,8 @@ class TogglesLayout(Widget):
 
     self._update_experimental_mode_icon()
 
-    # Mirror changes made from the MCU2 web UI, including while this page is open.
-    pitch_mode = self._read_pitch_assist_mode()
-    self._pitch_assist_setting.action_item.set_selected_button(pitch_mode)
-    # Refresh UI from the same V9e JSON file the planner polls.
-    v9e_on = read_grade_enabled()
-    self._predictive_grade_setting.action_item.set_state(v9e_on)
+    # Single unified Hill / Grade Assist state.
+    self._predictive_grade_setting.action_item.set_state(self._params.get_bool("NAPPredictiveGrade"))
     self._predictive_grade_setting.action_item.set_enabled(True)
 
     # TODO: make a param control list item so we don't need to manage internal state as much here
@@ -321,26 +288,7 @@ class TogglesLayout(Widget):
   def _set_longitudinal_personality(self, button_index: int):
     self._params.put("LongitudinalPersonality", button_index)
 
-  def _read_pitch_assist_mode(self):
-    try:
-      value = int(self._params.get("NAPPitchAssistMode", return_default=True) or 0)
-      return value if value in (0, 1, 2) else 0
-    except (TypeError, ValueError, OSError, KeyError):
-      return 0
-
-  def _set_pitch_assist_mode(self, button_index: int):
-    if button_index in (0, 1, 2):
-      self._params.put("NAPPitchAssistMode", button_index)
-
   def _set_predictive_grade_assist(self, enabled: bool):
-    # The existing controller polls this switch and ramps added support.
-    write_grade_enabled(enabled, offroad=not ui_state.started, allow_live=True)
-    actual = read_grade_enabled()
-    self._predictive_grade_setting.action_item.set_state(actual)
+    self._params.put_bool("NAPPredictiveGrade", bool(enabled))
+    self._predictive_grade_setting.action_item.set_state(bool(enabled))
     self._predictive_grade_setting.action_item.set_enabled(True)
-
-  def _set_grade_diagnostics(self, enabled: bool):
-    write_grade_diagnostics(enabled, offroad=not ui_state.started, allow_live=True)
-    actual = read_grade_diagnostics()
-    self._grade_diagnostics_setting.action_item.set_state(actual)
-    self._grade_diagnostics_setting.action_item.set_enabled(True)

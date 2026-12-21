@@ -96,9 +96,9 @@ function launch {
 
 # launch native webrtc live streamer
 pkill -f "webrtcd.*--port 5001" 2>/dev/null || true
-nohup env PYTHONPATH=/data/openpilot:/data/openpilot/teleoprtc_repo /usr/local/venv/bin/python3 -m openpilot.system.webrtc.webrtcd --host 0.0.0.0 --port 5001 > /tmp/webrtcd.log 2>&1 &
-
   export STREAM_BITRATE=4000000
+
+nohup env PYTHONPATH=/data/openpilot:/data/openpilot/teleoprtc_repo /usr/local/venv/bin/python3 -m openpilot.system.webrtc.webrtcd --host 0.0.0.0 --port 5001 > /tmp/webrtcd.log 2>&1 &
 
   # start manager
   cd system/manager

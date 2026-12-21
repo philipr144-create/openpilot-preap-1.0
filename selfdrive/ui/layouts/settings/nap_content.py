@@ -6,7 +6,6 @@ calibration, restore) have a single source.
 """
 
 # Preset values for float/int params exposed as multiple-button selectors.
-BRAKE_FACTOR_PRESETS = [0.5, 1.0, 1.5, 2.0]
 PEDAL_CAN_BUS_VALUES = [0, 2]
 
 # Follow distance is a 1..7 enum; values match the tap-spoof step on the stalk.
@@ -225,19 +224,13 @@ PREAP_TOGGLES = [
         "type": "bool"
     },
     {
-        "param": "NAPWideLowSpeedTurns",
-        "title": "Wider Low-Speed Turns",
-        "description": "Take a wider entrance on tight signaled turns to reduce curb cutting.",
-        "type": "bool"
-    },
-    {
         "param": "NAPLowSpeedSteeringRate",
         "title": "Low-Speed Steering Assist",
         "description": "Allow faster steering movement during tight signaled turns below 25 mph.",
         "type": "bool"
     },
     {
-        "param": "NAPTapLaneChange",
+        "param": "NapTapLaneChange",
         "title": "Tap Lane Change",
         "description": "Request one lane change with a brief turn-signal tap.",
         "type": "bool"
@@ -255,27 +248,9 @@ PREAP_TOGGLES = [
         "type": "bool"
     },
     {
-        "param": "NAPCornerAssist",
-        "title": "Corner Assist",
-        "description": "Adjust supported controls when approaching detected corners.",
-        "type": "bool"
-    },
-    {
-        "param": "NAPTurnPropulsionAssist",
-        "title": "Turn Propulsion Assist",
-        "description": "Autonomous throttle modulation and launch assist through turns and from a stop using steering and map context.",
-        "type": "bool"
-    },
-    {
         "param": "NAPHighwayExitAssist",
         "title": "Highway Exit Assist",
         "description": "Automatically prepares and slows for interstate off-ramps and highway forks using GPS and navigation intent.",
-        "type": "bool"
-    },
-    {
-        "param": "NAPPredictiveGrade",
-        "title": "Predictive Grade Assist",
-        "description": "Model pitch and road grade compensation for smooth uphill and downhill speed holding.",
         "type": "bool"
     },
     {

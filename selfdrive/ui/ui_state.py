@@ -166,11 +166,12 @@ class UIState:
     # Update started state
     self.started = self.sm["deviceState"].started and self.ignition
 
-    # Update recording audio state
-    self.recording_audio = self.params.get_bool("RecordAudio") and self.started
-
-    self.is_metric = self.params.get_bool("IsMetric")
-    self.always_on_dm = self.params.get_bool("AlwaysOnDM")
+    # Cache infrequent params (updated on 5s update_params() cycle, not every frame)
+    if not hasattr(self, '_record_audio_pref') or self.sm.frame % 300 == 0:
+      self._record_audio_pref = self.params.get_bool("RecordAudio")
+      self.is_metric = self.params.get_bool("IsMetric")
+      self.always_on_dm = self.params.get_bool("AlwaysOnDM")
+    self.recording_audio = self._record_audio_pref and self.started
 
   def _update_status(self) -> None:
     if self.started and self.sm.updated["selfdriveState"]:

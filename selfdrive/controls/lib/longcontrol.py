@@ -162,6 +162,7 @@ class LongControl:
     self.underresponse_seconds = 0.
     self.opposing_error_seconds = 0.
     self.grade_ff = 0.0
+    self.previous_grade_ff = 0.0
     self.grade_bias_mps2 = 0.0
 
   def reset(self):
@@ -174,6 +175,7 @@ class LongControl:
     self.underresponse_seconds = 0.
     self.opposing_error_seconds = 0.
     self.grade_ff = 0.0
+    self.previous_grade_ff = 0.0
     self.grade_bias_mps2 = 0.0
 
   def update(self, active, CS, a_target, should_stop, accel_limits, cruise_capture_speed=None, personality=None, hill_load_accel=None, grade_accel=None, scarab_capture_speed=None):
@@ -181,6 +183,7 @@ class LongControl:
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
     is_preap = self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+    brake_active = bool(CS.brakePressed or (is_preap and getattr(CS, 'brake', 0.0) > 0.0))
     # The caller supplies a capture speed only for fresh open-road cruise,
     # with no lead, stop, gas or brake ownership. Require actual speed loss
     # for a sustained interval before tracking a rising reference normally.
@@ -189,7 +192,7 @@ class LongControl:
     recovering = (is_preap and active and not should_stop
                   and cruise_capture_speed is not None
                   and all(np.isfinite(v) for v in (cruise_capture_speed, CS.vEgo, CS.aEgo, a_target))
-                  and PREAP_RECOVERY_MIN_SPEED <= CS.vEgo <= 32. and not CS.brakePressed
+                  and PREAP_RECOVERY_MIN_SPEED <= CS.vEgo <= 32. and not brake_active
                   and not getattr(CS, 'gasPressed', False)
                   and cruise_capture_speed - CS.vEgo >= PREAP_RECOVERY_SPEED_DEFICIT
                   and a_target >= 0. and CS.aEgo <= .05)
@@ -201,14 +204,14 @@ class LongControl:
     # can extend the old trim ceiling. Actual tracking error still owns effort.
     positive_trim_limit = MAX_POSITIVE_TRACKING_TRIM
     if (is_preap and active and cruise_capture_speed is not None and not should_stop
-        and not CS.brakePressed and not getattr(CS, 'gasPressed', False)
+        and not brake_active and not getattr(CS, 'gasPressed', False)
         and hill_load_accel is not None and np.isfinite(hill_load_accel)
         and np.isfinite(CS.vEgo) and np.isfinite(cruise_capture_speed)
         and np.isfinite(a_target) and a_target >= 0. and 8. <= CS.vEgo <= 35.
         and CS.vEgo <= cruise_capture_speed + .1):
       positive_trim_limit = float(np.clip(hill_load_accel + .10,
                                          MAX_POSITIVE_TRACKING_TRIM, MAX_HILL_TRACKING_TRIM))
-    if (is_preap and active and not should_stop and not CS.brakePressed
+    if (is_preap and active and not should_stop and not brake_active
         and not getattr(CS, 'gasPressed', False) and scarab_capture_speed is not None):
       positive_trim_limit = min(positive_trim_limit, scarab_capture_trim_limit(
         a_target, CS.vEgo, scarab_capture_speed, MAX_POSITIVE_TRACKING_TRIM))
@@ -240,6 +243,7 @@ class LongControl:
       self.underresponse_seconds = 0.
       self.opposing_error_seconds = 0.
       self.grade_ff = 0.0
+      self.previous_grade_ff = 0.0
 
     elif self.long_control_state == LongCtrlState.starting:
       output_accel = self.CP.startAccel
@@ -340,7 +344,7 @@ class LongControl:
         if personality is not None and not stop_release_active:
           # Planned acceleration already has the unified handoff. Pass its
           # changes through; rate-limit only additional positive feedback trim.
-          previous_trim = self.last_output_accel-self.previous_feedforward
+          previous_trim = self.last_output_accel - self.previous_grade_ff - self.previous_feedforward
           trim = output_accel-a_target
           if output_accel > 0. and output_accel > self.last_output_accel:
             trim = limit_positive_output_rise(
@@ -351,7 +355,7 @@ class LongControl:
           output_accel = shaped
         if (is_preap and grade_accel is not None and math.isfinite(grade_accel)
             and not should_stop and a_target > -1.0 and CS.vEgo >= 8.0):
-          if abs(CS.aEgo) < 0.08 and abs(error) < 0.08 and CS.vEgo >= 10.0:
+          if abs(CS.aEgo) < 0.08 and abs(error) < 0.08 and CS.vEgo >= 10.0 and abs(float(grade_accel)) < 0.20:
             self.grade_bias_mps2 += DT_CTRL / (45.0 + DT_CTRL) * (float(grade_accel) - self.grade_bias_mps2)
             self.grade_bias_mps2 = float(np.clip(self.grade_bias_mps2, -0.25, 0.25))
           raw_grade = float(grade_accel) - self.grade_bias_mps2
@@ -359,10 +363,16 @@ class LongControl:
         else:
           grade_ff_target = 0.0
         self.grade_ff += float(np.clip(grade_ff_target - self.grade_ff, -0.45 * DT_CTRL, 0.45 * DT_CTRL))
-        if is_preap and not should_stop and a_target > -1.0:
-          output_accel = float(np.clip(output_accel + self.grade_ff, accel_limits[0], accel_limits[1]))
+        applied_grade_ff = self.grade_ff
+        if should_stop and applied_grade_ff > 0.0:
+          applied_grade_ff = 0.0
+        if applied_grade_ff != 0.0:
+          output_accel = float(np.clip(output_accel + applied_grade_ff, accel_limits[0], accel_limits[1]))
+        self.previous_grade_ff = applied_grade_ff
         self.pid.control = output_accel
 
     self.previous_feedforward = a_target if self.long_control_state == LongCtrlState.pid else 0.
+    if self.long_control_state != LongCtrlState.pid:
+      self.previous_grade_ff = 0.0
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel

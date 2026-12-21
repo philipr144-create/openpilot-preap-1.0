@@ -19,7 +19,7 @@ from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCo
 from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
 from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
 from openpilot.selfdrive.controls.lib.rolling_entry_shadow import RollingEntryShadow
-from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking, read_enabled as read_turn_tracking
+from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
 from openpilot.selfdrive.controls.lib.unified_city_turn import soften_city_entry
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -226,19 +226,17 @@ class Controls:
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     if not hasattr(self, 'normal_cruise_smoothing_enabled') or self.sm.frame % 100 == 0:
       self.normal_cruise_smoothing_enabled = self.params.get_bool("NAPAdaptiveAccel")
-      try:
-        self.nap_hill_feedback_enabled = (self.params.get_bool("NAPPredictiveGrade")
-                                        and int(self.params.get("NAPPitchAssistMode", return_default=True)) == 2)
-      except (TypeError, ValueError, OSError):
-        self.nap_hill_feedback_enabled = False
-    scarab = (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and self.CP.openpilotLongitudinalControl
+      self.nap_hill_feedback_enabled = self.params.get_bool("NAPPredictiveGrade")
+    is_preap = self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+    cs_brake = bool(CS.brakePressed or (is_preap and getattr(CS, 'brake', 0.0) > 0.0))
+    scarab = (is_preap and self.CP.openpilotLongitudinalControl
               and not self.CP.pcmCruise and self.sm['selfdriveState'].experimentalMode)
     if scarab:
       self.LoC.grade_ff = 0.0
     cruise_capture_speed = None
     if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
         and self.normal_cruise_smoothing_enabled
-        and CC.longActive and not CS.gasPressed and not CS.brakePressed
+        and CC.longActive and not CS.gasPressed and not cs_brake
         and long_plan.allowThrottle and not long_plan.hasLead and not long_plan.shouldStop
         and not model_v2.action.shouldStop
         and not scarab
@@ -257,7 +255,7 @@ class Controls:
     hill_load_accel = None
     grade_accel = None
     if (not scarab and self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
-        and CC.longActive and not CS.gasPressed and not CS.brakePressed
+        and CC.longActive and not CS.gasPressed and not cs_brake
         and CS.vEgo >= 8.0
         and self.calibrated_pose is not None
         and self.sm.all_checks(["livePose", "liveCalibration"])
@@ -270,7 +268,7 @@ class Controls:
         if cruise_capture_speed is not None:
           hill_load_accel = max(0., grade_accel)
     scarab_capture_speed = None
-    if (scarab and CC.longActive and not CS.gasPressed and not CS.brakePressed
+    if (scarab and CC.longActive and not CS.gasPressed and not cs_brake
         and long_plan.allowThrottle and not long_plan.hasLead and not long_plan.shouldStop
         and not model_v2.action.shouldStop and not CS.leftBlinker and not CS.rightBlinker
         and CS.vEgo >= 5.0 and abs(self.curvature) <= 0.005
@@ -290,6 +288,19 @@ class Controls:
     # Reset desired curvature to current to avoid violating the limits on engage
     new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
 
+    # Refresh cached params before turn commitment so both agree on the same tick.
+    if self.sm.frame % 10 == 0:
+      self.lane_clearance_guard_enabled = self.params.get_bool("NAPLaneClearanceGuard")
+      self.nap_city_turns_enabled = self.params.get_bool("NAPCityTurns")
+      self.dynamic_turn_tracking_enabled = False
+
+    if self.sm.frame % 100 == 0:
+      self.wide_low_speed_turns_enabled = False
+      self.lane_centering_enabled = self.params.get_bool("NAPLaneCentering")
+      self.lane_centering_strength = self.params.get("NAPLaneCenteringStrength", return_default=True)
+      self.lane_centering_offset = self.params.get("NAPLaneCenterOffset", return_default=True)
+      self.nap_follow_distance = self.params.get("NAPFollowDistance", return_default=True)
+
     # Resolve manual/navigation turn commitment before entrance shaping.
     # Authorized city-turn paths bypass optional wide-entry shaping below.
     new_desired_curvature = self.navigation_turn_commit.update(
@@ -306,25 +317,13 @@ class Controls:
 
     one_blinker = CS.leftBlinker != CS.rightBlinker
 
-    # Existing subscriber only; no diagnostic readers or extra process.
-    if self.sm.frame % 10 == 0:
-      self.lane_clearance_guard_enabled = self.params.get_bool("NAPLaneClearanceGuard")
-      self.nap_city_turns_enabled = self.params.get_bool("NAPCityTurns")
-      self.dynamic_turn_tracking_enabled = read_turn_tracking(self.params) and self.nap_city_turns_enabled
-
-    if self.sm.frame % 100 == 0:
-      self.wide_low_speed_turns_enabled = self.params.get_bool("NAPWideLowSpeedTurns")
-      self.lane_centering_enabled = self.params.get_bool("NAPLaneCentering")
-      self.lane_centering_strength = self.params.get("NAPLaneCenteringStrength", return_default=True)
-      self.lane_centering_offset = self.params.get("NAPLaneCenterOffset", return_default=True)
-      self.nap_follow_distance = self.params.get("NAPFollowDistance", return_default=True)
-
     decision = getattr(self.navigation_turn_commit, 'decision', None)
-    manual_city_intent = manual_turn_intent(CS, decision, model_v2, time.monotonic())
+    ctrl_now = time.monotonic()
+    manual_city_intent = manual_turn_intent(CS, decision, model_v2, ctrl_now)
     # Keep the existing validated executor and rolling-entry geometry limits.
     # A lamp by itself is not a qualified manual turn.
     manual_city_conditioning = (self.nap_city_turns_enabled and CC.latActive
-                                and manual_turn_intent(CS, decision, model_v2, time.monotonic(), approach=True))
+                                and manual_turn_intent(CS, decision, model_v2, ctrl_now, approach=True))
     city_turn_path = manual_city_conditioning or manual_city_intent or getattr(self.navigation_turn_commit, 'active', False)
     # City turns must follow their model/commit path through the normal safety
     # limits, without an extra entrance-radius expansion or steering delay.
@@ -638,7 +637,7 @@ class Controls:
 
       # Only a current, paired, model-owned turn may soften new wind-in.
       # Leave the model path and longitudinal curvature preview untouched.
-      if (not scarab and self.nap_city_turns_enabled and not CS.brakePressed
+      if (not scarab and self.nap_city_turns_enabled and not cs_brake
           and not CS.leftBlindspot and not CS.rightBlindspot):
         new_desired_curvature = soften_city_entry(
           new_desired_curvature, self.desired_curvature, CS.vEgo, tracking_plan,
@@ -681,7 +680,7 @@ class Controls:
     if (not scarab and not city_turn_path
         and CC.latActive
         and nap_turn_speed_mph < 25.0
-        and (one_blinker or city_turn_path or self.nap_turn_rate_assist_active)
+        and (one_blinker or self.nap_turn_rate_assist_active)
         and abs(self.desired_curvature) >= 0.012
         and new_desired_curvature * self.desired_curvature > 0.0
         and abs(new_desired_curvature) < abs(self.desired_curvature) - 0.003

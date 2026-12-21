@@ -141,7 +141,7 @@ class ScarabCityTurnIntent:
     self.physical_turn_started = False
     self.intent_path_acquired = False
     self.turn_locked = False
-    self.model_owned = True
+    self.model_owned = False
     self.cue_allowed = False
     self.seed_allowed = False
     self.peak_actual_curvature = 0.0
@@ -188,6 +188,9 @@ class ScarabCityTurnIntent:
     self.cue_allowed = False
     self.queue_waiting = False
     self.stop_armed = False
+    self.turn_locked = False
+    self.intent_path_acquired = False
+    self.model_owned = False
     self.started = None
 
   def update(self, model, direction, speed, authorized, now, driver_assisting=False,
@@ -294,6 +297,7 @@ class ScarabCityTurnIntent:
       self.cue_allowed = True
       self.intent_path_acquired = signed_model_k >= 0.004
       self.turn_locked = True
+      self.model_owned = True
       self.last_gates = dict(mode=self.mode, speed_mps=speed, signed_model_k=signed_model_k,
                              heading_deg=math.degrees(self.heading))
       return True
@@ -390,7 +394,7 @@ class ScarabCityTurnIntent:
       model_owned=bool(self.model_owned),
       cue=bool(self.cue_allowed),
       seed=False,
-      direction_guard=bool(self.cue_allowed and self.state in ('WAITING', 'ENTRY', 'TURN')),
+      direction_guard=bool(self.cue_allowed and self.state in ('WAITING', 'TURN')),
     )
 
   def diagnostics(self, now=None, authorization=None):

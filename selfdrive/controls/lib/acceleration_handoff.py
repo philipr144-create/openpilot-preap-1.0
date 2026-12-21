@@ -229,7 +229,7 @@ class UnifiedCruiseSmoother:
       if speed > cruise + .5:
         request = min(request, 0.)
         priority = 'SPEED_CEILING'
-    eff_priority = priority if handoff_priority is None else handoff_priority
+    eff_priority = 'SPEED_CEILING' if priority == 'SPEED_CEILING' else (priority if handoff_priority is None else handoff_priority)
     return handoff_acceleration(
       request, previous, dt, personality, lower, upper, eff_priority,
       rise_jerk=rise, decel_jerk=decel)

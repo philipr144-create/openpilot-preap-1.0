@@ -19,7 +19,7 @@ from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets.html_render import HtmlRenderer, ElementType
 from openpilot.selfdrive.ui.layouts.settings.nap_content import (
-  BACKUP_EPAS_INSTRUCTIONS, BRAKE_FACTOR_PRESETS,
+  BACKUP_EPAS_INSTRUCTIONS,
   CALIBRATE_PEDAL_INSTRUCTIONS, CALIBRATE_RADAR_INSTRUCTIONS,
   FLASH_EPAS_INSTRUCTIONS, PEDAL_CAN_BUS_VALUES,
   RADAR_OFFSET_MAX, RADAR_OFFSET_MIN,
@@ -138,20 +138,6 @@ class NAPLayout(Widget):
       "Gently correct toward your selected lane position on clearly marked roads above 20 mph. "
       "Works with Lane Clearance Guard, which can constrain the correction near a detected boundary. Yields during turns, signaling and driver steering. "
       "The green path still shows the original model prediction. Changes apply during a trip.",
-    )
-    self._add_toggle(
-      "NAPCityTurnCoordination",
-      "Coordinated City Turns (Experimental)",
-      "Active city-turn preview and speed coordination. Requires City Turns. "
-      "Preserves brake hold, resume and steering override. Off restores existing turn behavior. "
-      "Default off; not road-validated.",
-    )
-    self._add_toggle(
-      "NAPDynamicTurnTracking",
-      "Dynamic Turn Tracking (Experimental)",
-      "Adds bounded steering correction to track the existing model turn path below 25 mph. "
-      "Adjusts with lane confidence and yields to driver steering. Requires City Turns. "
-      "Does not guarantee curb or lane clearance. Default off; not road-validated.",
     )
     self._spoken_status_toggle = toggle_item(
       "Spoken Control Status",
@@ -375,28 +361,6 @@ class NAPLayout(Widget):
     self._test_radar_btn.action_item.set_enabled(ui_state.is_offroad)
     self._all_items.append(self._test_radar_btn)
 
-    # ── Section 5: iBooster / Braking (not yet implemented — grayed out) ──
-    self._all_items.append(section_header_item("iBooster / Braking"))
-
-    self._add_toggle(
-      NAPParamKeys.IBOOSTER_ENABLED,
-      "iBooster Enabled",
-      "Enable the iBooster brake-by-wire system for electronic braking. (Not yet implemented)",
-      enabled=False,
-    )
-
-    brake_factor = self._params.get(NAPParamKeys.BRAKE_FACTOR, return_default=True)
-    self._brake_factor_buttons = multiple_button_item(
-      "Brake Factor",
-      "Multiplier for brake force. Higher values brake more aggressively. (Not yet implemented)",
-      buttons=["0.5x", "1.0x", "1.5x", "2.0x"],
-      button_width=130,
-      selected_index=find_preset_index(BRAKE_FACTOR_PRESETS, brake_factor),
-      callback=self._on_brake_factor,
-    )
-    self._brake_factor_buttons.action_item.set_enabled(False)
-    self._all_items.append(self._brake_factor_buttons)
-
     # ── Section 6: Advanced ──
     self._all_items.append(section_header_item("Advanced"))
 
@@ -514,9 +478,6 @@ class NAPLayout(Widget):
   def _on_pedal_can_bus(self, index: int):
     self._params.put(NAPParamKeys.PEDAL_CAN_BUS, PEDAL_CAN_BUS_VALUES[index])
     self._show_reboot_modal()
-
-  def _on_brake_factor(self, index: int):
-    self._params.put(NAPParamKeys.BRAKE_FACTOR, BRAKE_FACTOR_PRESETS[index])
 
   def _get_radar_offset(self) -> float:
     raw = self._params.get(NAPParamKeys.RADAR_OFFSET, return_default=True)
@@ -662,8 +623,6 @@ class NAPLayout(Widget):
         self._params.put_bool(key, default)
       elif isinstance(default, (int, float)):
         self._params.put(key, default)
-    self._params.put_bool("NAPCityTurnCoordination", False)
-    self._params.put_bool("NAPDynamicTurnTracking", False)
     self._params.put_bool("NAPMovingEngagement", False)
     # Force Pre-AP is locked on in the panel but DEFAULTS keeps it off
     # for non-UI consumers. Re-apply the lock after the wholesale loop
@@ -708,8 +667,6 @@ class NAPLayout(Widget):
     if not write_vision_leads(enabled):
       gui_app.push_widget(ConfirmDialog("Could not save Vision Lead Diagnostics. Please try again.", "OK"))
     self._vision_leads_toggle.action_item.set_state(read_vision_leads())
-    self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
-    self._fast_pedal_lift_toggle.action_item.set_state(read_fast_lead_lift())
 
   def _on_spoken_status(self, enabled):
     write_spoken_enabled(enabled)
@@ -769,6 +726,3 @@ class NAPLayout(Widget):
     self._pedal_bus_buttons.action_item.set_selected_button(
       0 if pedal_bus == 0 else 1)
 
-    brake_factor = self._params.get(NAPParamKeys.BRAKE_FACTOR, return_default=True)
-    self._brake_factor_buttons.action_item.set_selected_button(
-      find_preset_index(BRAKE_FACTOR_PRESETS, brake_factor))
