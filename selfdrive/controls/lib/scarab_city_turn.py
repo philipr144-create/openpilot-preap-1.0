@@ -7,7 +7,10 @@ turns with rate-limited corner speed control in non-experimental mode.
 import math
 
 MPH = 0.44704
-STOPPED_SPEED_MPS = 3.0 * MPH
+# Pre-AP standstill is a cruise status. Require zero raw ESP speed and
+# allow only residual filter error. No positive raw creep counts as a stop.
+STOP_FILTER_RESIDUAL_MPS = 0.03
+MIN_ENTRY_PROFILE_MPS = 0.30
 ROLLING_ENTRY_SPEED_MPS = 28.0 * MPH
 APPROACH_ARM_SPEED_MPS = 40.0 * MPH
 MAX_CONTINUE_SPEED_MPS = 35.0 * MPH
@@ -98,6 +101,13 @@ def scarab_target(model, mpc, valid, throttle, stop, forced):
     return min(mpc, 0.0)
   return min(model, mpc, 0.0 if stop or forced or not throttle else math.inf)
 
+
+def stopped_at_entry(speed, raw_speed):
+  # Standalone callers without ESP data must report exactly zero.
+  return (_finite(speed) and 0.0 <= speed <= STOP_FILTER_RESIDUAL_MPS
+          and (speed == 0.0 if raw_speed is None else _finite(raw_speed) and raw_speed == 0.0))
+
+
 class ScarabCityTurnIntent:
   """Drop-in unified intent owner for DesireHelper & modeld."""
   IMPLEMENTATION = 'scarab-unified-city-turn-v1'
@@ -123,6 +133,7 @@ class ScarabCityTurnIntent:
     self.queue_waiting = False
     self.heading = 0.0
     self.intent_distance = 0.0
+    self.entry_distance = 0.0
     self.search_distance = 0.0
     self.search_elapsed = 0.0
     self.active_elapsed = 0.0
@@ -140,7 +151,6 @@ class ScarabCityTurnIntent:
     self.last_event = None
     self.peak_blinker_speed = None
     self.near_path_frames = 0
-    self.yielded = False
 
   @property
   def phase(self):
@@ -182,7 +192,7 @@ class ScarabCityTurnIntent:
 
   def update(self, model, direction, speed, authorized, now, driver_assisting=False,
              transient_unavailable=False, actual_curvature=None, stationary_wait=False,
-             steering_disengage=False):
+             steering_disengage=False, raw_speed=None):
     previous_cue = self.cue_allowed
     self.cue_allowed = False
     self.seed_allowed = False
@@ -191,6 +201,11 @@ class ScarabCityTurnIntent:
       return False
     if steering_disengage:
       self.cancel('STEERING_DISENGAGE')
+      return False
+    # A matching path after release is not a new driver request.
+    # Process takeover even on a repeated or unavailable model frame.
+    if driver_assisting:
+      self.cancel('DRIVER_OVERRIDE', block=True)
       return False
     if transient_unavailable or not _finite(now) or not _finite(speed):
       self.suspend('INPUTS_UNAVAILABLE')
@@ -202,8 +217,9 @@ class ScarabCityTurnIntent:
       self.cancel('AUTHORIZATION_LOST', block=self.started is not None)
       return False
 
-    allowed_now = bool(authorized or (stationary_wait and speed <= STOPPED_SPEED_MPS))
-    if not allowed_now and not driver_assisting:
+    stopped = stopped_at_entry(speed, raw_speed)
+    allowed_now = bool(authorized or (stationary_wait and stopped))
+    if not allowed_now:
       self.cancel('AUTHORIZATION_LOST', block=self.started is not None)
       return False
 
@@ -218,8 +234,8 @@ class ScarabCityTurnIntent:
       self.suspend('MODEL_FRAME_REGRESSED')
       return False
     if frame == self.frame:
-      if driver_assisting or now - self.last_frame_time > 0.15:
-        self.suspend('DRIVER_YIELD' if driver_assisting else 'MODEL_FRAME_STALE')
+      if now - self.last_frame_time > 0.15:
+        self.suspend('MODEL_FRAME_STALE')
         return False
       self.cue_allowed = previous_cue and allowed_now
       return self.cue_allowed
@@ -255,7 +271,7 @@ class ScarabCityTurnIntent:
     travel = speed * dt
     if self.started is not None:
       self.intent_distance += travel
-      if speed > 0.3:
+      if not stopped:
         self.active_elapsed += dt
       else:
         self.waiting_elapsed += dt
@@ -266,24 +282,8 @@ class ScarabCityTurnIntent:
         if self.heading >= math.radians(10.0):
           self.physical_turn_started = True
 
-    if driver_assisting:
-      # Evidence gathered during steering override cannot qualify a restart.
-      self.near_path_frames = 0
-      self.yielded = True
-      self.state = 'WAIT'
-      self.reason = 'DRIVER_YIELD'
-      self.cue_allowed = False
-      return False
-
-    if self.yielded:
-      # A released wheel touch is not a fresh turn authorization.
-      if self.near_path_frames < 2:
-        self.state = 'WAIT'
-        self.reason = 'WAIT_AFTER_DRIVER_YIELD'
-        return False
-      self.yielded = False
-
-    if speed <= 0.30 and not self.physical_turn_started:
+    if stopped and not self.physical_turn_started:
+      self.entry_distance = 0.0
       self.mode = 'stopped'
       self.stop_armed = True
       self.queue_waiting = True
@@ -314,7 +314,9 @@ class ScarabCityTurnIntent:
       self.mode = 'rolling'
       self.started = now
 
-    self.queue_waiting = bool(self.stop_armed and speed <= 1.5 * MPH and not self.physical_turn_started)
+    # Stop origin survives departure, queue status does not. A rolling
+    # right shares the entry shape without inheriting a launch or a pulse.
+    self.queue_waiting = False
     if self.turn_started is None and (self.physical_turn_started or self.near_path_frames >= 2):
       self.turn_started = now
     # Conditioning and path acquisition are different. Prime Scarab promptly,
@@ -333,7 +335,18 @@ class ScarabCityTurnIntent:
                              near_path_frames=self.near_path_frames)
       return True
 
-    self.intent_path_acquired = self.near_path_frames >= 2 or self.physical_turn_started
+    # Count travel only after corroborated turn-in, never from stalk time.
+    # A stop after the approach starts a new rollout under the same owner.
+    if (self.turn_started is not None and self.near_path_frames >= 2
+        and signed_model_k >= .004 and _finite(actual_curvature)
+        and sign * actual_curvature >= .002):
+      self.entry_distance += travel
+
+    # Retain the prior speed-profile boundary independently of stop origin.
+    # A creep must not introduce a fresh or held profile for turn propulsion.
+    # Once physically turning, retain the existing continuation behavior.
+    profile_ready = self.near_path_frames >= 2 and (speed > MIN_ENTRY_PROFILE_MPS or self.physical_turn_started)
+    self.intent_path_acquired = profile_ready or self.physical_turn_started
     self.turn_locked = True
     self.model_owned = True
 
@@ -361,7 +374,7 @@ class ScarabCityTurnIntent:
       mode=self.mode, speed_mps=speed, signed_model_k=signed_model_k,
       heading_deg=math.degrees(self.heading), physical_turn_started=self.physical_turn_started,
       # Publish only current, corroborated geometry to the shared speed plan.
-      path_credible=self.near_path_frames >= 2,
+      path_credible=profile_ready,
       peak_actual_curvature=self.peak_actual_curvature,
     )
     return True
@@ -369,6 +382,9 @@ class ScarabCityTurnIntent:
   def execution_contract(self):
     return dict(
       version=1,
+      entry_mode=self.mode,
+      entry_distance_m=round(self.entry_distance, 3),
+      physical_turn_started=self.physical_turn_started,
       state=self.state,
       source_frame=self.frame,
       model_owned=bool(self.model_owned),

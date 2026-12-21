@@ -47,6 +47,31 @@ class TestScarabPipeline(unittest.TestCase):
              final_desire=('turnLeft' if direction==1 else 'turnRight') if i.cue_allowed else 'none')
     return m, d, t
 
+  def test_override_needs_valid_signal_release(self):
+    self.step(0)
+    self.step(1)
+    old = self.dh.manual_entry.maneuver_id
+    self.cs.steeringPressed = True
+    self.step(2)
+    self.cs.steeringPressed = False
+    self.dh.suspend_for_navigation(self.cs)
+    self.cs.rightBlinker = True
+    self.step(3)
+    self.cs.canValid = self.cs.leftBlinker = self.cs.rightBlinker = False
+    self.step(4)
+    self.cs.canValid = self.cs.leftBlinker = True
+    for i in range(5, 15):
+      self.step(i)
+      self.assertTrue(self.dh.manual_entry.blocked)
+      self.assertFalse(self.dh.manual_turn_command_active)
+    self.cs.leftBlinker = False
+    self.step(15)
+    self.cs.leftBlinker = True
+    self.step(16)
+    self.step(17)
+    self.assertTrue(self.dh.manual_turn_command_active)
+    self.assertNotEqual(old, self.dh.manual_entry.maneuver_id)
+
   def test_coordinated_approach_never_invents_preview(self):
     _, d, _ = self.step(0, curve=False)
     p = d['city_turn_plan']
@@ -81,14 +106,15 @@ class TestScarabPipeline(unittest.TestCase):
     self.step(0)
     self.assertTrue(self.step(1, controller='replacement')[1]['manual_turn_blocked'])
 
-  def test_driver_touch_needs_new_evidence(self):
+  def test_driver_touch_cannot_resume_on_new_evidence(self):
     self.step(0)
     self.step(1)
     self.cs.steeringPressed = True
     self.assertEqual(self.step(2)[1]['final_desire'], 'none')
     self.cs.steeringPressed = False
     self.assertEqual(self.step(3)[1]['final_desire'], 'none')
-    self.assertEqual(self.step(4)[1]['final_desire'], 'turnLeft')
+    self.assertEqual(self.step(4)[1]['final_desire'], 'none')
+    self.assertEqual(self.dh.manual_entry.reason, 'DRIVER_OVERRIDE')
 
   def test_inconsistent_execution_withdraws_existing_authority(self):
     self.step(0)

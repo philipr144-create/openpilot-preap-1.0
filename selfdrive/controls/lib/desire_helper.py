@@ -70,8 +70,14 @@ class DesireHelper:
       self.last_city_toggle_read = now
     return self.manual_turns_enabled
 
+  @staticmethod
+  def _signal_released(carstate):
+    return carstate.canValid and not (carstate.leftBlinker or carstate.rightBlinker)
+
   def suspend_for_navigation(self, carstate):
-    self.manual_entry.reset()
+    # Temporary ownership changes must not rearm a cancelled physical turn.
+    if not self.manual_entry.blocked or self._signal_released(carstate):
+      self.manual_entry.reset()
     self.manual_turn_direction = 0
     self.accepted_request_controller = None
     self.manual_turn_gates = {'owner_suppression': True}
@@ -126,7 +132,7 @@ class DesireHelper:
     self.refresh_city_turns(now)
     self.manual_turn_poll += 1
 
-    if not one_blinker:
+    if self._signal_released(carstate):
       self.manual_turn_cancelled = False
       self.manual_entry.reset()
       self.accepted_request_controller = None
@@ -187,10 +193,10 @@ class DesireHelper:
       self.manual_turn_command_active = self.manual_entry.update(
         model, direction, max(0.0, v_ego), authorized, now,
         transient_unavailable=not inputs_valid, actual_curvature=actual_curvature, stationary_wait=stationary_wait,
-        driver_assisting=(carstate.steeringPressed and not getattr(carstate, "steeringDisengage", False)
-                          and direction in (1, 2)
-                          and all(v for k, v in self.manual_turn_gates.items() if k != 'no_driver_override')),
-        steering_disengage=bool(getattr(carstate, "steeringDisengage", False)))
+        driver_assisting=bool(carstate.steeringPressed and
+                              (self.manual_entry.maneuver_id is not None or (classified and one_blinker))),
+        steering_disengage=bool(getattr(carstate, "steeringDisengage", False)),
+        raw_speed=getattr(carstate, "vEgoRaw", None))
       if (self.manual_entry.started is not None or self.manual_entry.stop_armed or self.manual_entry.turn_locked) and classified:
         self.accepted_request_controller = (manual_turn_request_controller
                                             if type(manual_turn_request_controller) is str and manual_turn_request_controller else None)

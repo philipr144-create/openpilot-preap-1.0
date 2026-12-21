@@ -68,13 +68,23 @@ class CityTurns(unittest.TestCase):
     c.reset()
     self.assertTrue(c.update(model(3),1,0.,True,.15))
 
-  def test_light_yield_requires_fresh_path_to_resume(self):
-    c=sc.ScarabCityTurnIntent()
-    self.assertTrue(c.update(model(1),1,4.,True,0.))
-    self.assertFalse(c.update(model(2),1,4.,False,.05,driver_assisting=True))
-    self.assertFalse(c.update(model(3),1,4.,True,.1))
-    self.assertFalse(c.update(model(4,-.02,-.04),1,4.,True,.15))
-    self.assertTrue(c.update(model(5,-.02,-.04),1,4.,True,.2))
+  def test_override_retires_turn_even_on_duplicate_or_unavailable_frame(self):
+    for direction, sign in ((1,-1),(2,1)):
+      for frame, unavailable in ((3,False),(2,False),(3,True)):
+        c=sc.ScarabCityTurnIntent()
+        for i in range(3):
+          self.assertTrue(c.update(model(i,sign*.02,sign*.04),direction,4.,True,i*.05))
+        old=c.maneuver_id
+        self.assertFalse(c.update(model(frame),direction,4.,False,.15,
+                                  driver_assisting=True,transient_unavailable=unavailable))
+        self.assertEqual(c.reason,'DRIVER_OVERRIDE')
+        self.assertTrue(c.blocked)
+        self.assertFalse(c.turn_locked or c.cue_allowed or c.intent_path_acquired)
+        for i in range(4,44):
+          self.assertFalse(c.update(model(i,sign*.02,sign*.04),direction,4.,True,i*.05))
+        c.reset()
+        self.assertTrue(c.update(model(44),direction,4.,True,2.2))
+        self.assertNotEqual(old,c.maneuver_id)
 
   def test_missing_actual_curvature_not_completion(self):
     c=sc.ScarabCityTurnIntent()

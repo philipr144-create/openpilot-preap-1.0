@@ -21,6 +21,7 @@ from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnG
 from openpilot.selfdrive.controls.lib.rolling_entry_shadow import RollingEntryShadow
 from openpilot.selfdrive.controls.lib.dynamic_turn_tracking import DynamicTurnTracking, read_enabled as read_turn_tracking
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
+from openpilot.selfdrive.controls.lib.unified_city_turn import soften_city_entry
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -634,6 +635,14 @@ class Controls:
         new_desired_curvature = 0.0
       elif CS.rightBlinker and new_desired_curvature < 0.0:
         new_desired_curvature = 0.0
+
+      # Only a current, paired, model-owned turn may soften new wind-in.
+      # Leave the model path and longitudinal curvature preview untouched.
+      if (not scarab and self.nap_city_turns_enabled and not CS.brakePressed
+          and not CS.leftBlindspot and not CS.rightBlindspot):
+        new_desired_curvature = soften_city_entry(
+          new_desired_curvature, self.desired_curvature, CS.vEgo, tracking_plan,
+          self.navigation_turn_commit.unified_manual.preview_heading_deg)
 
     # Tesla city-curve envelope experiment.
     # Disabled in vehicle operation pending replay/safety validation.

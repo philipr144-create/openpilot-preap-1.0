@@ -338,6 +338,54 @@ class UnifiedCityTurnIntent:
       limits=dict(search_time_s=self.MAX_SECONDS, rolling_admission_mph=25., continuation_mph=35.))
 
 
+def _ramp(value, start, end):
+  u = min(1., max(0., (value - start) / (end - start)))
+  return u * u * (3. - 2. * u)
+
+
+def soften_city_entry(request, previous, speed, plan, preview_heading_deg):
+  """Only reduce new same-side wind-in under the executor's live direction guard."""
+  if not isinstance(plan, dict) or not all(finite(v) for v in (request, previous, speed, preview_heading_deg)):
+    return request
+  x = plan.get('execution')
+  direction = plan.get('direction')
+  heading = plan.get('measured_heading_deg')
+  if (plan.get('owner') != 'driver' or plan.get('phase') != 'TURN'
+      or plan.get('acquired') is not True or plan.get('geometry_status') != 'CURRENT'
+      or type(direction) is not int or direction not in (1, 2)
+      or not 20. < preview_heading_deg <= 120.
+      or not .3 < speed <= MAX_ENTRY_SPEED or not finite(heading) or not -2. <= heading < 10.
+      or not isinstance(x, dict) or x.get('state') != 'TURN'
+      or x.get('model_owned') is not True or x.get('seed') is not False
+      or x.get('physical_turn_started') is not False or x.get('entry_mode') not in ('rolling', 'stopped')):
+    return request
+  distance = x.get('entry_distance_m')
+  sign = -1 if direction == 1 else 1
+  target, prior = sign * request, sign * previous
+  if not finite(distance) or distance < 0. or not 0. <= prior < target or target <= .003:
+    return request
+
+  if direction == 1:
+    # Avoid delaying an already slow or stopped left across traffic.
+    if x['entry_mode'] != 'rolling':
+      return request
+    strength = _ramp(speed, 4.5, 6.)
+    travel_release = _ramp(distance, 1., 8.)
+    max_trim = .004
+  else:
+    # The right-hand rollout is a distance blend for both origins. Fade
+    # it out continuously before ordinary rolling-right speed.
+    strength = 1. - _ramp(speed, 2.5, 4.5)
+    travel_release = _ramp(distance, 1.8, 7.)
+    max_trim = .009
+  release = max(travel_release, _ramp(heading, 2., 10.))
+  # A weak or fading bend needs the model's full remaining request.
+  # Preview is directional evidence only. It cannot establish clearance.
+  strength *= _ramp(preview_heading_deg, 20., 32.)
+  trim = strength * (1. - release) * min(max_trim, .25 * (target - .003))
+  return sign * max(prior, target - trim)
+
+
 class UnifiedTurnExecutor:
   """Feedback-side consumer: no heading, completion, or acquisition lifecycle.
 
@@ -358,6 +406,7 @@ class UnifiedTurnExecutor:
     self.last_model_time = None
     self.seed = self.floor = 0.
     self.active = self.direction_guard = False
+    self.preview_heading_deg = 0.
     self.side = 'none'
     self.state = 'UNIFIED OFF'
     self.revoked_identity = None
@@ -365,6 +414,7 @@ class UnifiedTurnExecutor:
   def update(self, curvature, cs, lat_active, decision, model, healthy, now):
     from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit
     self.active=self.direction_guard=False
+    self.preview_heading_deg = 0.
     self.side='none'
     self.floor=0.
     p=paired_turn_plan(decision,model,now)
@@ -414,6 +464,7 @@ class UnifiedTurnExecutor:
     self.side='left' if sign<0 else 'right'
     evidence=ManualTurnCommit.path_evidence(model,sign,continuing=True,require_raw_direction=False)
     credible=bool(evidence and evidence[0])
+    self.preview_heading_deg = math.degrees(evidence[1]) if credible else 0.
     self.active=True
     self.direction_guard=bool(x.get('direction_guard') is True and credible
                               and not ManualTurnCommit.alignment_correction(model,curvature))
