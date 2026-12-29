@@ -443,6 +443,8 @@ class EasyTripBridge:
     self._last_good_rm_mono: float = -1e9
     self._off_route_since: Optional[float] = None
     self._last_reroute_mono: float = -1e9
+    self._last_moving_hdg_err: float = 0.0
+    self._last_route_ambig: bool = True
     self._owns_nav_snapshot: bool = False
     self._route_lock = threading.Lock()
     self._fetching_route: bool = False
@@ -540,10 +542,14 @@ class EasyTripBridge:
       # Actively DR-fused pose stays fresh across 2 Hz ticks (avoids 0.15 s sawtooth against 1.5 s gate).
       src_age = float(fdr.get("source_age_s") or 0.0)
       pub_gps_age = min(0.55, max(0.0, src_age))
-    # Bridge brief <=1.5 s no_road_match gaps across intersections using last valid road match.
+    # Decouple Easy Trip position ambiguity from nap_mapd's 300 m curve-speed lookahead flag.
     proj_valid = bool(rm.get("valid", False))
-    path_ambig = bool(rm.get("path_ambiguous", False))
+    path_ambig = bool(self._last_route_ambig)
     hdg_err = rm.get("heading_error_deg")
+    _spd_snap = float(fdr.get("speed_mps") or 0.0)
+    if _spd_snap < 1.5 or hdg_err is None:
+      # Car has not rolled: heading has not changed (ignore noisy standstill GPS bearing).
+      hdg_err = self._last_moving_hdg_err
     mt_err = rm.get("distance_m")
     if proj_valid and not path_ambig:
       self._last_good_rm = {"heading_error_deg": hdg_err, "distance_m": mt_err}
@@ -745,6 +751,11 @@ class EasyTripBridge:
       self._route_error = ""
       self._release_nav_snapshot(time.monotonic(), "Easy Trip disabled")
     self._sync_nav_maneuvers_param(now_enabled and self._cfg["mode"] == "intent")
+    try:
+      from openpilot.selfdrive.nap.noo_engine.easy_trip_feature import preflight_check
+      self.preflight = preflight_check(map_dir=self.map_dir)
+    except Exception:
+      pass
 
   def _sync_nav_maneuvers_param(self, want_on: bool) -> None:
     """Auto-sync `NAPNavigationManeuvers` to Easy Trip Intent mode, restoring prior value."""
@@ -892,6 +903,8 @@ class EasyTripBridge:
     # Consume nap_mapd's single road lock (no competing HMM matcher) and project
     # onto the active OSRM route to get true along-route progress & cross-track.
     unified_hmm = None
+    if not (isinstance(road_match, dict) and road_match.get("valid")):
+      self._last_route_ambig = True
     if isinstance(road_match, dict) and road_match.get("valid"):
       rm_xt = road_match.get("distance_m")
       prog_m = None
@@ -906,15 +919,25 @@ class EasyTripBridge:
           on_route = route_xt <= _on_route_lim
       elif self.easy_trip.active_route is not None and fused_dr is not None and self.easy_trip.active_route.steps:
         prog_m = 0.0
+      _raw_hdg = road_match.get("heading_error_deg")
+      if eff_speed >= 1.5 and isinstance(_raw_hdg, (int, float)) and math.isfinite(_raw_hdg):
+        self._last_moving_hdg_err = float(_raw_hdg)
+        _eff_hdg = float(_raw_hdg)
+      else:
+        # Car has not rolled: keep last valid heading error instead of standstill GPS jitter.
+        _eff_hdg = self._last_moving_hdg_err
+      # Ambiguity for Easy Trip is relative to Easy Trip's active route, NOT nap_mapd's 300 m ahead curve fork flag.
+      _route_ambig = not (on_route and (eff_speed < 2.0 or _eff_hdg <= 45.0))
+      self._last_route_ambig = _route_ambig
       unified_hmm = {
         "valid": True,
-        "ambiguous": bool(road_match.get("path_ambiguous", False)),
+        "ambiguous": _route_ambig,
         "way_id": road_match.get("way_id"),
         "road_name": road_match.get("name"),
         "cross_track_m": rm_xt,
         "route_progress_m": prog_m,
         "on_route": on_route,
-        "heading_error_deg": road_match.get("heading_error_deg"),
+        "heading_error_deg": _eff_hdg,
       }
 
     horizon = None

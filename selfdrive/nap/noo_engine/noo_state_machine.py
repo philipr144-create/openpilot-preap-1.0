@@ -425,12 +425,17 @@ class NoOStateMachine:
       self._clear_lane_change()
       if self.exit_sequence is not None:
         self.exit_sequence.withdraw()
-      safety_flags.append(f"match_{match.reason}")
+      deg_why = (
+        "off_route" if not match.on_route
+        else ("ambiguous_match" if match.ambiguous
+              else ("no_route_progress" if match.route_progress_m is None else match.reason))
+      )
+      safety_flags.append(f"match_{deg_why}")
       return mk(
         NoOPhase.DEGRADED_ANNOUNCE_ONLY,
         banner="NOO Paused — Check Position",
-        sub=f"Match: {match.reason}",
-        reason=f"degraded:{match.reason}",
+        sub=f"Match: {deg_why}",
+        reason=f"degraded:{deg_why}",
       )
 
     # 7. Driver override gate (steering press, brake, or opposite stalk immediately wins)
