@@ -1,6 +1,7 @@
 from openpilot.selfdrive.controls.lib.turn_context import driver_braking, classify_route_maneuver, maneuver_context, city_turns_enabled
 from openpilot.selfdrive.controls.lib.turn_steering_gate import matching_signal
 from openpilot.selfdrive.modeld.exit_sequence import ExitSequence
+from openpilot.selfdrive.modeld.exit_corridor_provider import ExitCorridorProvider
 from openpilot.selfdrive.modeld.navigation_city_turn import NavigationCityTurn
 """Driver-confirmed navigation desires and synthetic announcement requests."""
 import json
@@ -56,7 +57,7 @@ def reliable_position(state):
       or type(quality.get('heading_error_deg')) not in (int, float)
       or not 0 <= quality['heading_error_deg'] <= 20):
     return False
-  limits = (('match_error_m', 15.0), ('gps_accuracy_m', 20.0), ('gps_age_s', 1.5))
+  limits = (('match_error_m', 15.0), ('gps_accuracy_m', 28.0), ('gps_age_s', 1.5))
   return all(type(quality.get(name)) in (int, float) and
              math.isfinite(quality[name]) and 0 <= quality[name] <= limit
              and (name != 'gps_accuracy_m' or quality[name] > 0)
@@ -132,6 +133,7 @@ class NavigationDesire:
     self.turn_guidance_started = False
     self.passed_key = None
     self.exit_sequence = ExitSequence()
+    self.exit_corridor_provider = ExitCorridorProvider(allow_left_exit=False)
     self.city_bridge = NavigationCityTurn()
     self.signal_status_path = '/dev/shm/nap_navigation_signal_status.json'
 
@@ -150,9 +152,9 @@ class NavigationDesire:
       # The producer has already projected GPS to received_mono. Deduct only
       # transport/consumer age, never the GPS sensor age a second time.
       age = now - state['received_mono']
-      self._distance_valid = 0 <= age <= .25
+      self._distance_valid = 0 <= age <= .75
       self._distance_value = raw - max(0.0, speed) * age if self._distance_valid else raw
-    elif not 0 <= elapsed <= .25:
+    elif not 0 <= elapsed <= .75:
       # A loop gap must not revive a maneuver already counted past zero.
       # Wait for a new server snapshot rather than guessing unobserved travel.
       self._distance_valid = False
@@ -168,6 +170,15 @@ class NavigationDesire:
       from openpilot.common.params import Params
       self.params = Params()
     return self.params.get_bool("NAPNavigationManeuvers")
+
+  def highway_exit_enabled(self):
+    try:
+      if not hasattr(self, 'params'):
+        from openpilot.common.params import Params
+        self.params = Params()
+      return bool(self.params.get_bool("NAPHighwayExitAssist"))
+    except Exception:
+      return False
 
   def claims_tap(self, now=None, prepare=False):
     now = time.monotonic() if now is None else now
@@ -265,6 +276,28 @@ class NavigationDesire:
       return desire
 
     if state is None:
+      if (self.city_bridge.accepted() and not steering_override
+          and not getattr(cs, 'steeringDisengage', False)
+          and signal is None and not signal_owned_by_tap
+          and lat_active):
+        _st_hold = None
+        try:
+          with open(self.signal_status_path) as _hs:
+            _raw = _hs.read(4097)
+          _st_hold = json.loads(_raw) if len(_raw) <= 4096 else None
+        except (OSError, ValueError, TypeError):
+          pass
+        _hold_out = self.city_bridge.step(None, None, cs, cc, now=now, enabled=city_enabled,
+          model=model, model_valid=model_inputs_valid, physical_direction=physical_direction,
+          signal_status=_st_hold, actual_curvature=actual_curvature)
+        if _hold_out.get('reason') == 'NAVIGATION_SOURCE_HOLD':
+          self.decision['navigation_turn'] = _hold_out
+          _req = _hold_out.get('request')
+          if _req is not None:
+            self.decision.update(route_id=_req['route_id'], maneuver_id=_req['maneuver_id'],
+                                 maneuver_type=_req['kind'], modifier='left' if _req['direction']==1 else 'right')
+            current_maneuver_id = _req['maneuver_id']
+          return result(_hold_out['desire'], _hold_out['reason'], _hold_out['indicator'])
       self.city_bridge.withdraw('NAVIGATION_WITHDRAWN')
       self.reset_countdown()
       if ((steering_override or lat_disengaged or getattr(cs, 'steeringDisengage', False)
@@ -344,7 +377,7 @@ class NavigationDesire:
     if str(getattr(cs, 'gearShifter', 'drive')) not in ('drive', 'low', 'sport', 'eco'):
       self.reset_countdown(state)
       return result('none', 'Navigation requires a forward driving gear')
-    side = {'left': 'left', 'slight left': 'left', 'right': 'right', 'slight right': 'right'}.get(modifier)
+    side = {'left': 'left', 'slight left': 'left', 'sharp left': 'left', 'right': 'right', 'slight right': 'right', 'sharp right': 'right'}.get(modifier)
     if (self.city_bridge.accepted() or self.city_bridge.handoff_active(now)) and state['route_id']==self.city_bridge.key[0]:
       side='left' if self.city_bridge.direction==1 else 'right'
     if side is None:
@@ -426,9 +459,20 @@ class NavigationDesire:
       else:
         if self.started is None:
           self.started = now
-      # Actual lamp feedback must precede any maneuver. This is an evidence
-      # consumer, not a ramp detector: existing modeld supplies no corridor
-      # evidence, so this patch alone cannot authorize automatic ramp entry.
+      # Actual lamp feedback must precede any maneuver. When caller supplies no
+      # corridor evidence and NAPHighwayExitAssist is enabled, evaluate the
+      # curve-invariant, exit-lane-only, right-exit-default vision corridor gate.
+      corridor_reason = 'caller_supplied' if exit_corridor is not None else 'highway_exit_assist_off'
+      if exit_corridor is None and self.highway_exit_enabled():
+        corridor_res = self.exit_corridor_provider.evaluate(
+          state=state, direction=1 if side == 'left' else 2,
+          distance_m=distance, now=now, model=model,
+          model_valid=bool(model_inputs_valid), speed_mps=speed,
+          blindspot_occupied=bool(cs.leftBlindspot if side == 'left' else cs.rightBlindspot))
+        exit_corridor = corridor_res.evidence
+        exit_model_frame = corridor_res.frame_id
+        corridor_reason = corridor_res.reason
+      self.decision['exit_corridor_reason'] = corridor_reason
       exit_sequence_used = True
       sequence = self.exit_sequence.update(
         route_id=state['route_id'], maneuver_id=maneuver_id,

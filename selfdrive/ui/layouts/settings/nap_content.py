@@ -236,12 +236,6 @@ PREAP_TOGGLES = [
         "type": "bool"
     },
     {
-        "param": "NAPNavigationManeuvers",
-        "title": "Navigation Maneuvers",
-        "description": "Allow fresh navigation instructions to guide upcoming maneuvers.",
-        "type": "bool"
-    },
-    {
         "param": "NAPMapDrivingAssist",
         "title": "Map Driving Assist",
         "description": "Use fresh map context to reduce cruise speed for mapped road features even when route navigation is not active. Map data may only lower the speed target; vision, radar, and the driver remain authoritative.",

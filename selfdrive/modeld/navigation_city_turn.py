@@ -20,6 +20,7 @@ class NavigationCityTurn:
     self.last_result=None
     self.handoff_started=None
     self.signal_lamp_mono=None
+    self._invalid_since=None
 
   def handoff_active(self, now):
     return (self.intent.phase=='COMPLETE' and self.request is not None
@@ -41,15 +42,25 @@ class NavigationCityTurn:
   def step(self, state, distance, cs, cc, *, now, enabled, model, model_valid,
            physical_direction=0, signal_status=None, actual_curvature=None):
     if not navigation_source_valid(state,now) or type(distance) not in (int,float) or not math.isfinite(distance):
+      # Short 1.0 s grace while already accepted/blinking so transient GPS jitter doesn't turn a held blinker into a 1-tap flash.
+      if (self.accepted() and physical_direction==0 and not cs.steeringPressed
+          and not getattr(cs,'steeringDisengage',False)):
+        if self._invalid_since is None:
+          self._invalid_since=now
+        if 0<=now-self._invalid_since<=1.0:
+          hold_ind = self.direction if (self.request and self.request.get('signal_source')=='synthetic_feedback') else 0
+          return self._result('none',hold_ind,'NAVIGATION_SOURCE_HOLD')
+      self._invalid_since=None
       self.withdraw('NAVIGATION_SOURCE_INVALID')
       return self._result('none',0,'NAVIGATION_SOURCE_INVALID')
+    self._invalid_since=None
     if type(physical_direction) is not int or physical_direction not in (0,1,2):
       self.withdraw('INVALID_PHYSICAL_SIGNAL')
       return self._result('none',0,'INVALID_PHYSICAL_SIGNAL')
     if self.intent.phase=='COMPLETE':
       return self._release(state,cs,cc,now,enabled,model_valid,physical_direction)
     incoming=(state['route_id'],state['maneuver_id'])
-    requested={'left':1,'slight left':1,'right':2,'slight right':2}.get(state['maneuver']['modifier'],0)
+    requested={'left':1,'slight left':1,'sharp left':1,'right':2,'slight right':2,'sharp right':2}.get(state['maneuver']['modifier'],0)
     keep=False
     if self.key and incoming!=self.key and self.accepted():
       # A normal next-step display update can precede physical completion.
@@ -85,7 +96,7 @@ class NavigationCityTurn:
       self.withdraw('NAVIGATION_OVERRIDE_OR_DISABLED')
       return self._result('none',0,'NAVIGATION_OVERRIDE_OR_DISABLED')
     accepted=self.accepted()
-    if not keep and not (0<distance<=80. or accepted and distance<=80.):
+    if not keep and not (-8.<=distance<=80.):
       self.withdraw('OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
       return self._result('none',0,'OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
     token=hashlib.sha256(('|'.join((self.controller,*key))).encode()).hexdigest()[:32]
@@ -124,7 +135,7 @@ class NavigationCityTurn:
     stationary=0<=cs.vEgo<=.3 and not self.intent.physical_turn_started
     authorized=bool(verified and model_valid and cc.latActive)
     waiting=bool(verified and model_valid and stationary and not cc.latActive)
-    guidance_window=min(40.,max(12.,max(0.,cs.vEgo)*3.))
+    guidance_window=min(45.,max(15.,max(0.,cs.vEgo)*3.5))
     # Announcement can lead acquisition; geometry gathering above 25 mph is
     # allowed, but new conditioning still requires the existing guidance window.
     enter_window=accepted or keep or distance<=guidance_window

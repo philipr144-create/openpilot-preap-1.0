@@ -298,7 +298,13 @@ def heading_weight(speed):
   return 32.0 * (speed - 1.5) / (8.0 - 1.5)
 
 
-def match_way(lat, lon, bearing, speed, ways):
+HIGHWAY_ROAD_CLASSES = frozenset(("motorway", "trunk", "motorway_link", "trunk_link"))
+ARTERIAL_ROAD_CLASSES = frozenset(("primary", "secondary", "tertiary", "primary_link", "secondary_link", "tertiary_link"))
+LOCAL_ROAD_CLASSES = frozenset(("residential", "unclassified", "living_street", "service", "track"))
+RAMP_ROAD_CLASSES = frozenset(("motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link"))
+
+
+def match_way(lat, lon, bearing, speed, ways, prev_way_id=None, prev_highway=None):
   best = None
   h_weight = heading_weight(speed)
 
@@ -340,7 +346,25 @@ def match_way(lat, lon, bearing, speed, ways):
         h_weight * min(heading_error, 90.0) / 90.0
       )
 
-      score = distance + heading_penalty
+      hw = str((way.tags or {}).get("highway") or "")
+      continuity_adj = 0.0
+      if prev_way_id is not None and way.id == prev_way_id and heading_error <= 40.0:
+        # Strong hysteresis so a 70 mph interstate / 55 mph highway stays fused to its road.
+        if speed >= 26.0:
+          continuity_adj -= 18.0
+        elif speed >= 18.0:
+          continuity_adj -= 12.0
+        elif speed >= 8.0:
+          continuity_adj -= 4.0
+      elif prev_highway and hw not in RAMP_ROAD_CLASSES:
+        if speed >= 24.0 and prev_highway in ("motorway", "trunk") and hw in LOCAL_ROAD_CLASSES:
+          continuity_adj += 28.0
+        elif speed >= 18.0 and prev_highway in ("motorway", "trunk", "primary", "secondary", "tertiary") and hw in LOCAL_ROAD_CLASSES:
+          continuity_adj += 18.0
+      elif speed >= 26.0 and hw in LOCAL_ROAD_CLASSES and prev_way_id is None:
+        continuity_adj += 10.0
+
+      score = distance + heading_penalty + continuity_adj
 
       candidate = {
         "way": way,
@@ -358,7 +382,10 @@ def match_way(lat, lon, bearing, speed, ways):
   if best is None:
     return None
 
-  if best["distance"] > MATCH_MAX_DISTANCE_M:
+  max_dist = MATCH_MAX_DISTANCE_M
+  if prev_way_id is not None and best["way"].id == prev_way_id and speed >= 18.0 and best["heading_error"] <= 35.0:
+    max_dist = max(MATCH_MAX_DISTANCE_M, 42.0)
+  if best["distance"] > max_dist:
     return None
 
   return best
@@ -1507,12 +1534,22 @@ class NapMapD:
     self.sm = messaging.SubMaster(
       ["gpsLocation", "navRoute"]
     )
+    # Optional in-process Easy Trip & DR pose bridge (zero extra daemons / zero extra msgq readers!).
+    self.easy_trip_bridge = None
+    try:
+      from openpilot.selfdrive.nap.easy_trip_bridge import EasyTripBridge
+      self.easy_trip_bridge = EasyTripBridge()
+    except Exception:
+      self.easy_trip_bridge = None
 
     self.offline_roads = OfflineRoadStore()
     self.offline_metadata = None
     self.offline_error = None
     self._offline_checked_position = None
     self.map_source = "osm_overpass"
+    self._prev_way_id = None
+    self._prev_highway = None
+    self._no_match_streak = 0
     self.cache = load_cache()
 
     self.nodes = {}
@@ -1532,6 +1569,52 @@ class NapMapD:
         self.cache = None
         self.nodes = {}
         self.ways = []
+
+  def _attach_easy_trip(self, payload, now_mono, fix, selection, speed, events=()):
+    """Run EasyTripBridge safely on ALL paths (including no_road_match) with 0 extra msgq readers."""
+    if self.easy_trip_bridge is None:
+      return
+    try:
+      cs_speed = speed
+      yaw_rate_cw = 0.0
+      try:
+        with open('/dev/shm/nap_tesla_localization.json', encoding='utf-8') as _tf:
+          _td = json.loads(_tf.read(8192))
+        _vm = _td.get('vehicle_motion') or {}
+        _rows = _vm.get('rows') or []
+        if _rows and isinstance(_rows[-1], list) and len(_rows[-1]) >= 3:
+          _v = float(_rows[-1][1])
+          if math.isfinite(_v) and _v >= 0.0:
+            cs_speed = _v
+          if len(_rows) >= 2 and isinstance(_rows[-2], list) and len(_rows[-2]) >= 3:
+            _dt = float(_rows[-1][0]) - float(_rows[-2][0])
+            if 0.01 <= _dt <= 1.0:
+              _dyaw = (float(_rows[-1][2]) - float(_rows[-2][2]) + math.pi) % (2.0 * math.pi) - math.pi
+              yaw_rate_cw = _dyaw / _dt
+      except Exception:
+        pass
+      road_match_info = {
+        "valid": bool(payload.get("valid")),
+        "path_ambiguous": bool(payload.get("path_ambiguous", False)),
+        "way_id": payload.get("road", {}).get("way_id"),
+        "name": payload.get("road", {}).get("name"),
+        "distance_m": payload.get("match", {}).get("distance_m"),
+        "heading_error_deg": payload.get("match", {}).get("heading_error_deg"),
+      }
+      fused_dr, easy_trip = self.easy_trip_bridge.update(
+        now_mono=now_mono,
+        fix=fix,
+        selection=selection,
+        speed_mps=cs_speed,
+        yaw_rate_cw=yaw_rate_cw,
+        road_match=road_match_info,
+        events=events,
+      )
+      if fused_dr is not None:
+        payload["fused_dr"] = fused_dr
+      payload["easy_trip"] = easy_trip
+    except Exception:
+      pass
 
   def need_fetch(self, lat, lon):
     if self.cache is None:
@@ -1690,15 +1773,25 @@ class NapMapD:
       bearing,
       speed,
       self.ways,
+      prev_way_id=getattr(self, "_prev_way_id", None),
+      prev_highway=getattr(self, "_prev_highway", None),
     )
 
     if match is None:
+      self._no_match_streak = getattr(self, "_no_match_streak", 0) + 1
+      if speed < 10.0 or self._no_match_streak >= 4:
+        self._prev_way_id = None
+        self._prev_highway = None
       payload["status"] = "no_road_match"
       payload["error"] = self.last_error
+      self._attach_easy_trip(payload, now_mono, fix, selection, speed, events=())
       atomic_json(SNAPSHOT, payload)
       return
 
     way = match["way"]
+    self._prev_way_id = way.id
+    self._prev_highway = str((way.tags or {}).get("highway") or "")
+    self._no_match_streak = 0
 
     # Shadow-only diagnostic: do not replace match, way or control geometry.
     try:
@@ -1898,6 +1991,7 @@ class NapMapD:
       "error": self.last_error,
     })
 
+    self._attach_easy_trip(payload, now_mono, fix, selection, speed, events=events)
     atomic_json(SNAPSHOT, payload)
     # NAP_WORLD_V3_EXPORT_HOOK: optional DISPLAY-ONLY async export.
     # This never changes map matching, lookahead, steering or map control data.

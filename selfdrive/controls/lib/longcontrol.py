@@ -279,27 +279,29 @@ class LongControl:
         else:
           self.feedback_accel += DT_CTRL / (PREAP_MEASURED_ACCEL_RC + DT_CTRL) * (CS.aEgo - self.feedback_accel)
       filtered_error = (a_target - self.feedback_accel) if (is_preap and self.feedback_accel is not None) else error
-      if is_preap and abs(filtered_error) >= 0.06 and self.pid.i * filtered_error < 0.0:
+      if is_preap and abs(filtered_error) >= 0.20 and self.pid.i * filtered_error < 0.0:
         self.opposing_error_seconds = min(0.5, self.opposing_error_seconds + DT_CTRL)
       else:
         self.opposing_error_seconds = 0.0
 
-      # PREAP_OUTER_PID_ANTI_WINDUP_V2
-      # Rapidly unwind when the requested acceleration opposes stored trim OR
-      # sustained filtered tracking error consistently opposes it (>= 0.25 s).
-      # Brief aEgo fluctuations during steady cruise never erase hill trim.
-      if (
-          self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
-          and abs(error) >= 0.04
-          and self.pid.i * error < 0.0
-          and (self.pid.i * a_target < 0.0 or self.opposing_error_seconds >= 0.25 - 1e-9)
+      # PREAP_OUTER_PID_ANTI_WINDUP_V3
+      # Immediately unwind positive trim on strong braking (a_target <= -0.75).
+      # Otherwise use filtered error so brief raw aEgo noise during mild
+      # cruise/hill dips cannot erase needed hill/road-load trim. Fast unwind
+      # on moderate opposing targets or sustained large opposing error (>= 0.40 s).
+      if is_preap and self.pid.i > 0.0 and a_target <= -0.75:
+        self.pid.i = max(0.0, self.pid.i - 2.00 * DT_CTRL)
+      elif (
+          is_preap
+          and abs(filtered_error) >= 0.04
+          and self.pid.i * filtered_error < 0.0
+          and (
+              (a_target <= -0.50 and self.pid.i > 0.0)
+              or (a_target >= 0.10 and self.pid.i < 0.0)
+              or self.opposing_error_seconds >= 0.40 - 1e-9
+          )
       ):
-        unwind_rate = 0.60
-
-        if a_target <= -0.75:
-          unwind_rate = 2.00
-
-        unwind_step = unwind_rate * DT_CTRL
+        unwind_step = 0.60 * DT_CTRL
 
         if self.pid.i > 0.0:
           self.pid.i = max(

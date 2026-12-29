@@ -1,4 +1,14 @@
-"""Advisory only: detect aborted or straight-path stalled city turns."""
+"""Advisory only: detect aborted or straight-path stalled city turns.
+
+Offline candidate addressing 2026-12-25 false 'CANNOT MAKE TURN' on 61c--27:
+  - Previously unwinding_exit only ran when `not diag_valid`. When diagnostics
+    were valid and the turn was unwinding smoothly (peak >= 0.035 and actual
+    dropping toward straight while model decreases in the same direction), a
+    driver-led unwind could trip collapsed_straight.
+  - Now allows smooth same-direction unwinding exit regardless of diag_valid,
+    while still catching mid-turn reversals (signed_model <= -0.008) and stalled
+    straight-path failures.
+"""
 import json
 import math
 
@@ -6,7 +16,6 @@ DECISION_PATH = "/dev/shm/nap_navigation_decision.json"
 DECISION_READ_INTERVAL_S = 0.05
 MAX_DECISION_AGE_S = 0.35
 
-# Benign lifecycle terminations that must not trigger a take-over warning.
 BENIGN_REASONS = frozenset((
   "DRIVER_OVERRIDE",
   "NEAR_PATH_STRAIGHT",
@@ -101,9 +110,13 @@ class TurnAssistanceMonitor:
     if acquired and signed_actual > self.peak_actual_curv:
       self.peak_actual_curv = signed_actual
 
-    # 1) Mid-turn reversal or straight-path collapse before EXIT/COMPLETE.
-    unwinding_exit = (not diag_valid and self.peak_actual_curv >= .04
-                      and signed_actual < .6 * self.peak_actual_curv)
+    # Smooth unwinding after a committed turn (e.g. driver finishing/aligning exit)
+    # should not raise CANNOT MAKE TURN just because model curvature leads back to 0.
+    unwinding_exit = (
+      self.peak_actual_curv >= .035
+      and signed_actual < .85 * self.peak_actual_curv
+      and signed_model >= -.004
+    )
     if acquired and phase not in ("EXIT", "HANDOFF", "COMPLETE") and not unwinding_exit:
       lost = signed_model <= -.008
       if lost:
@@ -129,7 +142,6 @@ class TurnAssistanceMonitor:
       self.bad_since = None
       self.collapse_since = None
 
-    # 2) Blinker-gated straight path (rolling/accelerating straight through intersection).
     rolling_straight = (
       not acquired
       and not path_acquired

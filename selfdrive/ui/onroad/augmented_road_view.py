@@ -97,13 +97,27 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height)
     )
 
-    # Render the base camera view
-    super()._render(rect)
+    if getattr(self._hud_renderer, 'pip_info_mode', False):
+      # PiP info mode: clean dark dashboard with camera tucked into top-right card.
+      rl.draw_rectangle_rec(self._content_rect, rl.Color(12, 16, 20, 255))
+      pip_rect = self._hud_renderer.get_pip_camera_rect(self._content_rect)
+      rl.end_scissor_mode()
+      rl.begin_scissor_mode(int(pip_rect.x), int(pip_rect.y), int(pip_rect.width), int(pip_rect.height))
+      super()._render(pip_rect)
+      rl.end_scissor_mode()
+      rl.begin_scissor_mode(int(self._content_rect.x), int(self._content_rect.y),
+                            int(self._content_rect.width), int(self._content_rect.height))
+      border_col = BORDER_COLORS.get(ui_state.status, BORDER_COLORS[UIStatus.DISENGAGED])
+      rl.draw_rectangle_rounded_lines_ex(pip_rect, 0.06, 10, 5, border_col)
+      self._hud_renderer.render(self._content_rect)
+    else:
+      # Render the base camera view
+      super()._render(rect)
 
-    # Draw all UI overlays
-    self.model_renderer.render(self._content_rect)
-    self.vision_lead_overlay.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
+      # Draw all UI overlays
+      self.model_renderer.render(self._content_rect)
+      self.vision_lead_overlay.render(self._content_rect)
+      self._hud_renderer.render(self._content_rect)
     self.alert_renderer.render(self._content_rect)
     self.driver_state_renderer.render(self._content_rect)
     if self._parked_for_routes():

@@ -3,7 +3,6 @@ import math
 import json
 import threading
 from pathlib import Path
-from urllib.request import Request, urlopen
 import pyray as rl
 from collections.abc import Callable
 from enum import IntEnum
@@ -16,7 +15,20 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos
 from openpilot.system.ui.lib.multilang import tr, trn
 from openpilot.system.ui.widgets.label import gui_label
-from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.widgets import Widget, DialogResult
+from openpilot.system.ui.widgets.keyboard import Keyboard
+try:
+  from openpilot.selfdrive.nap.easy_trip_bridge import (
+    read_config as read_easy_trip_config,
+    write_config as write_easy_trip_config,
+    record_recent as record_easy_trip_recent,
+    search_destinations as search_easy_trip_destinations,
+  )
+except Exception:
+  read_easy_trip_config = None
+  write_easy_trip_config = None
+  record_easy_trip_recent = None
+  search_easy_trip_destinations = None
 
 HEADER_HEIGHT = 80
 HEAD_BUTTON_FONT_SIZE = 40
@@ -25,7 +37,7 @@ SPACING = 25
 RIGHT_COLUMN_WIDTH = 750
 REFRESH_INTERVAL = 10.0
 PRESETS_PATH = Path('/data/nap_destination_presets.json')
-PAIRING_KEY_PATH = Path('/data/openpilot/server/phone_navigation/.pairing-key')
+MAP_SNAPSHOT_PATH = Path('/dev/shm/nap_map_context.json')
 
 
 class HomeLayoutState(IntEnum):
@@ -62,25 +74,64 @@ class HomeLayout(Widget):
 
     self.update_notif_rect = rl.Rectangle(0, 0, 200, HEADER_HEIGHT - 10)
     self.alert_notif_rect = rl.Rectangle(0, 0, 220, HEADER_HEIGHT - 10)
-    self.routes_rect = rl.Rectangle(0, 0, 220, HEADER_HEIGHT - 10)
+    self.routes_rect = rl.Rectangle(0, 0, 240, HEADER_HEIGHT - 10)
+
+    # Consolidated Easy Trip state (zero dead phone-nav HTTP calls)
     self.route_rows = []
     self.home_route_rows = []
     self.route_presets = []
+    self.et_cfg = self._load_et_cfg()
+    self.et_status = {}
+    self._last_et_poll = 0.0
     self.route_message = ''
     self.route_busy = False
+    self.search_results = []
+    self.search_source = ''
+    self.search_active = False
+    self._search_keyboard = Keyboard(max_text_size=80)
+    self._et_toggle_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_mode_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_voice_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_clear_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_search_rect = rl.Rectangle(0, 0, 0, 0)
+    self._route_items = []  # parallel list of destination dicts for tappable rows
 
     self._prime_widget = PrimeWidget()
     self._setup_widget = SetupWidget()
 
     self._exp_mode_button = ExperimentalModeButton()
     # PHILLYFORK_OFFROAD_V0_2: home-only wallpaper, never drawn onroad.
-    self._phillyfork_bg = None  # lazy texture: only loaded when HOME is rendered
+    self._phillyfork_bg = None
     self._setup_callbacks()
+
+  def _load_et_cfg(self):
+    if read_easy_trip_config is not None:
+      try:
+        return read_easy_trip_config()
+      except Exception:
+        pass
+    return {'enabled': False, 'voice_intent_enabled': False, 'mode': 'shadow', 'destination_text': '', 'recents': []}
+
+  def _poll_et_status(self):
+    now = time.monotonic()
+    if now - self._last_et_poll < 0.75:
+      return
+    self._last_et_poll = now
+    self.et_cfg = self._load_et_cfg()
+    try:
+      if MAP_SNAPSHOT_PATH.is_file():
+        data = json.loads(MAP_SNAPSHOT_PATH.read_text(encoding='utf-8'))
+        if isinstance(data, dict):
+          self.et_status = data
+    except (OSError, ValueError, TypeError):
+      pass
 
   def show_event(self):
     super().show_event()
     self._exp_mode_button.show_event()
     self.last_refresh = time.monotonic()
+    self._last_et_poll = 0.0
+    self._poll_et_status()
     self._refresh()
     self._load_routes()
 
@@ -90,28 +141,86 @@ class HomeLayout(Widget):
       self.route_presets = data.get('presets', [])[:6] if isinstance(data, dict) else []
     except (OSError, ValueError):
       self.route_presets = []
+    self.et_cfg = self._load_et_cfg()
 
-  def _start_route(self, preset):
-    if self.route_busy:
+  def _home_destinations(self):
+    items = []
+    for p in self.route_presets:
+      loc = p.get('location')
+      if isinstance(loc, (list, tuple)) and len(loc) == 2:
+        items.append({
+          'name': str(p.get('name', 'Destination'))[:35],
+          'label': str(p.get('label', ''))[:72],
+          'lat': float(loc[1]),
+          'lon': float(loc[0]),
+          'tag': 'PRESET',
+        })
+    return items
+
+  def _start_route(self, dest):
+    """Select destination directly into Easy Trip config + recents (no HTTP dependency)."""
+    if record_easy_trip_recent is None:
+      self.route_message = 'Easy Trip bridge unavailable.'
+      return
+    try:
+      name = str(dest.get('name') or 'Destination')[:48]
+      label = str(dest.get('label') or name)[:96]
+      lat = float(dest['lat']) if 'lat' in dest else float(dest['location'][1])
+      lon = float(dest['lon']) if 'lon' in dest else float(dest['location'][0])
+      self.et_cfg = record_easy_trip_recent(name, label, lat, lon)
+      self.search_active = False
+      self.search_results = []
+      mode_label = 'INTENT' if self.et_cfg.get('mode') == 'intent' else 'SHADOW'
+      self.route_message = f'Destination set: {name} ({mode_label} mode). Ready!'
+    except Exception as exc:
+      self.route_message = f'Could not save destination: {str(exc)[:60]}'
+
+  def _open_search_keyboard(self):
+    if search_easy_trip_destinations is None:
+      self.route_message = 'Search unavailable.'
+      return
+    self._search_keyboard.reset(min_text_size=1)
+    self._search_keyboard.set_title('Address, street, business, or ZIP')
+    self._search_keyboard.set_text('')
+    self._search_keyboard.set_callback(self._on_search_submit)
+    gui_app.push_widget(self._search_keyboard)
+
+  def _on_search_submit(self, result: DialogResult):
+    if result != DialogResult.CONFIRM:
+      return
+    query = (self._search_keyboard.text or '').strip()
+    if not query:
       return
     self.route_busy = True
-    self.route_message = 'Sending destination…'
+    self.search_active = True
+    self.search_results = []
+    self.route_message = f'Searching "{query[:32]}"…'
+    near_lat = near_lon = None
+    fdr = self.et_status.get('fused_dr') or self.et_status.get('gps') or {}
+    if isinstance(fdr, dict):
+      lat_v = fdr.get('lat') if 'lat' in fdr else fdr.get('latitude')
+      lon_v = fdr.get('lon') if 'lon' in fdr else fdr.get('longitude')
+      if isinstance(lat_v, (int, float)) and isinstance(lon_v, (int, float)):
+        near_lat, near_lon = float(lat_v), float(lon_v)
 
     def work():
       try:
-        key = PAIRING_KEY_PATH.read_text().strip()
-        body = json.dumps({'destination': {'label': preset['label'], 'location': preset['location']}}).encode()
-        request = Request('http://127.0.0.1:7070/phone-nav/api/start', data=body,
-                          headers={'Content-Type': 'application/json', 'X-NAP-Phone-Key': key})
-        with urlopen(request, timeout=4) as response:
-          result = json.load(response)
-        self.route_message = 'Destination set. Route will calculate when GPS and internet are ready.' if result.get('active') else 'Route service did not start.'
-      except Exception:
-        self.route_message = 'Could not reach navigation service. Check the comma connection.'
+        hits, src = search_easy_trip_destinations(query, near_lat=near_lat, near_lon=near_lon, limit=5, allow_online=True)
+        self.search_results = hits
+        self.search_source = src
+        if hits:
+          src_lbl = 'Offline Missouri index' if src == 'offline' else ('Coordinates' if src == 'offline_coords' else 'Online search')
+          self.route_message = f'{src_lbl} · {len(hits)} match(es) — tap one below.'
+        elif src == 'offline_no_internet':
+          self.route_message = 'Not found offline and no internet connection for business lookup.'
+        else:
+          self.route_message = f'No matches found for "{query[:32]}".'
+      except Exception as exc:
+        self.route_message = f'Search error: {str(exc)[:60]}'
       finally:
         self.route_busy = False
 
-    threading.Thread(target=work, name='nap-preset-route', daemon=True).start()
+    threading.Thread(target=work, name='nap-et-search', daemon=True).start()
 
   def _setup_callbacks(self):
     self.update_alert.set_dismiss_callback(lambda: self._set_state(HomeLayoutState.HOME))
@@ -122,29 +231,41 @@ class HomeLayout(Widget):
     self.settings_callback = callback
 
   def _set_state(self, state: HomeLayoutState):
-    # propagate show/hide events
     if state != self.current_state:
       if state == HomeLayoutState.HOME:
         self._exp_mode_button.show_event()
-
       if state in self._layout_widgets:
         self._layout_widgets[state].show_event()
       if self.current_state in self._layout_widgets:
         self._layout_widgets[self.current_state].hide_event()
-
     self.current_state = state
+
+  def _et_summary_line(self) -> str:
+    cfg = self.et_cfg
+    if not cfg.get('enabled'):
+      return 'Easy Trip OFF · tap EASY TRIP to search or pick a preset.'
+    mode_lbl = 'INTENT' if cfg.get('mode') == 'intent' else 'SHADOW'
+    dest = (cfg.get('destination_text') or '').strip()
+    if not dest:
+      return f'Easy Trip ON ({mode_lbl}) · no destination selected.'
+    et = self.et_status.get('easy_trip') if isinstance(self.et_status.get('easy_trip'), dict) else {}
+    r_stat = str(et.get('route_status') or '')
+    dist_m = (et.get('destination') or {}).get('distance_m') if isinstance(et.get('destination'), dict) else None
+    dist_txt = f' · {dist_m / 1609.34:.1f} mi' if isinstance(dist_m, (int, float)) and dist_m > 0 else ''
+    stat_txt = f' · {r_stat.replace("_", " ")}' if r_stat and r_stat not in ('disabled', 'idle') else ''
+    return f'Easy Trip {mode_lbl} · {dest[:28]}{dist_txt}{stat_txt}'
 
   def _render(self, rect: rl.Rectangle):
     current_time = time.monotonic()
     if current_time - self.last_refresh >= REFRESH_INTERVAL:
       self._refresh()
       self.last_refresh = current_time
+    self._poll_et_status()
 
     if self.current_state == HomeLayoutState.HOME:
       self._render_phillyfork_backdrop(rect)
     self._render_header()
 
-    # Render content based on current state
     if self.current_state == HomeLayoutState.HOME:
       self._render_home_content()
     elif self.current_state == HomeLayoutState.UPDATE:
@@ -192,54 +313,70 @@ class HomeLayout(Widget):
       self._set_state(HomeLayoutState.ALERTS)
     elif rl.check_collision_point_rec(mouse_pos, self.routes_rect):
       self._load_routes()
+      self.search_active = False
+      self.search_results = []
       self._set_state(HomeLayoutState.HOME if self.current_state == HomeLayoutState.ROUTES else HomeLayoutState.ROUTES)
     elif self.current_state == HomeLayoutState.HOME and not self.route_busy:
+      items = self._home_destinations()
       for index, row in enumerate(self.home_route_rows):
-        if rl.check_collision_point_rec(mouse_pos, row) and index < len(self.route_presets):
-          self._start_route(self.route_presets[index])
+        if rl.check_collision_point_rec(mouse_pos, row) and index < len(items):
+          self._start_route(items[index])
           break
-    elif self.current_state == HomeLayoutState.ROUTES and not self.route_busy:
-      for index, row in enumerate(self.route_rows):
-        if rl.check_collision_point_rec(mouse_pos, row) and index < len(self.route_presets):
-          self._start_route(self.route_presets[index])
-          break
+    elif self.current_state == HomeLayoutState.ROUTES:
+      if rl.check_collision_point_rec(mouse_pos, self._et_toggle_rect) and write_easy_trip_config is not None:
+        new_val = not bool(self.et_cfg.get('enabled'))
+        self.et_cfg = write_easy_trip_config({'enabled': new_val})
+        self.route_message = 'Easy Trip enabled.' if new_val else 'Easy Trip disabled — normal mode active.'
+      elif rl.check_collision_point_rec(mouse_pos, self._et_mode_rect) and write_easy_trip_config is not None:
+        new_mode = 'shadow' if self.et_cfg.get('mode') == 'intent' else 'intent'
+        self.et_cfg = write_easy_trip_config({'mode': new_mode})
+        self.route_message = f'Mode set to {new_mode.upper()}.'
+      elif rl.check_collision_point_rec(mouse_pos, self._et_voice_rect) and write_easy_trip_config is not None:
+        new_v = not bool(self.et_cfg.get('voice_intent_enabled'))
+        self.et_cfg = write_easy_trip_config({'voice_intent_enabled': new_v})
+        self.route_message = 'Voice intent ON.' if new_v else 'Voice intent OFF.'
+      elif rl.check_collision_point_rec(mouse_pos, self._et_clear_rect) and write_easy_trip_config is not None:
+        self.et_cfg = write_easy_trip_config({'destination_text': '', 'destination_lat': None, 'destination_lon': None})
+        self.search_active = False
+        self.search_results = []
+        self.route_message = 'Destination cleared.'
+      elif rl.check_collision_point_rec(mouse_pos, self._et_search_rect) and not self.route_busy:
+        self._open_search_keyboard()
+      elif not self.route_busy:
+        for index, row in enumerate(self.route_rows):
+          if rl.check_collision_point_rec(mouse_pos, row) and index < len(self._route_items):
+            self._start_route(self._route_items[index])
+            break
 
   def _render_header(self):
     font = gui_app.font(FontWeight.MEDIUM)
-    rl.draw_rectangle_rounded(self.routes_rect, 0.3, 10, rl.Color(75, 95, 255, 255) if self.current_state == HomeLayoutState.ROUTES else rl.Color(54, 77, 239, 255))
-    gui_label(self.routes_rect, 'ROUTES', 34, rl.WHITE)
+    et_on = bool(self.et_cfg.get('enabled'))
+    btn_color = rl.Color(24, 168, 130, 255) if (et_on and self.current_state != HomeLayoutState.ROUTES) else (rl.Color(75, 95, 255, 255) if self.current_state == HomeLayoutState.ROUTES else rl.Color(54, 77, 239, 255))
+    rl.draw_rectangle_rounded(self.routes_rect, 0.3, 10, btn_color)
+    gui_label(self.routes_rect, 'DONE' if self.current_state == HomeLayoutState.ROUTES else 'EASY TRIP', 34, rl.WHITE, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
 
     version_text_width = 400
 
-    # Update notification button
     if self.update_available:
       version_text_width -= self.update_notif_rect.width
-
-      # Highlight if currently viewing updates
       highlight_color = rl.Color(75, 95, 255, 255) if self.current_state == HomeLayoutState.UPDATE else rl.Color(54, 77, 239, 255)
       rl.draw_rectangle_rounded(self.update_notif_rect, 0.3, 10, highlight_color)
-
       text = tr("UPDATE")
       text_size = measure_text_cached(font, text, HEAD_BUTTON_FONT_SIZE)
       text_x = self.update_notif_rect.x + (self.update_notif_rect.width - text_size.x) // 2
       text_y = self.update_notif_rect.y + (self.update_notif_rect.height - text_size.y) // 2
       rl.draw_text_ex(font, text, rl.Vector2(int(text_x), int(text_y)), HEAD_BUTTON_FONT_SIZE, 0, rl.WHITE)
 
-    # Alert notification button
     if self.alert_count > 0:
       version_text_width -= self.alert_notif_rect.width
-
-      # Highlight if currently viewing alerts
       highlight_color = rl.Color(255, 70, 70, 255) if self.current_state == HomeLayoutState.ALERTS else rl.Color(226, 44, 44, 255)
       rl.draw_rectangle_rounded(self.alert_notif_rect, 0.3, 10, highlight_color)
-
       alert_text = trn("{} ALERT", "{} ALERTS", self.alert_count).format(self.alert_count)
       text_size = measure_text_cached(font, alert_text, HEAD_BUTTON_FONT_SIZE)
       text_x = self.alert_notif_rect.x + (self.alert_notif_rect.width - text_size.x) // 2
       text_y = self.alert_notif_rect.y + (self.alert_notif_rect.height - text_size.y) // 2
       rl.draw_text_ex(font, alert_text, rl.Vector2(int(text_x), int(text_y)), HEAD_BUTTON_FONT_SIZE, 0, rl.WHITE)
 
-    # Version text (right aligned)
     if self.update_available or self.alert_count > 0:
       version_text_width -= SPACING * 1.5
 
@@ -248,7 +385,6 @@ class HomeLayout(Widget):
     gui_label(version_rect, self._version_text, 48, rl.WHITE, alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
 
   def _render_phillyfork_backdrop(self, rect: rl.Rectangle):
-    # Offroad HOME only. Cover-crop to avoid distorting the road artwork.
     if self._phillyfork_bg is None:
       self._phillyfork_bg = gui_app.texture("images/phillyfork_offroad_road.png", 1672, 941)
     tex = self._phillyfork_bg
@@ -266,7 +402,6 @@ class HomeLayout(Widget):
       crop_x, crop_y = 0, (tex.height - crop_h) / 2
     source = rl.Rectangle(crop_x, crop_y, crop_w, crop_h)
     rl.draw_texture_pro(tex, source, rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
-    # Legibility overlay; leaves the neon-road scene visible.
     rl.draw_rectangle_rec(rect, rl.Color(1, 8, 20, 112))
 
   def _render_home_content(self):
@@ -279,20 +414,79 @@ class HomeLayout(Widget):
   def _render_alerts_view(self):
     self.offroad_alert.render(self.content_rect)
 
+  def _render_pill(self, rect, label, active, active_color):
+    bg = active_color if active else rl.Color(38, 48, 60, 255)
+    rl.draw_rectangle_rounded(rect, 0.18, 10, bg)
+    gui_label(rect, label, 30, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+
   def _render_routes_view(self):
+    x, y, w, h = self.content_rect.x, self.content_rect.y, self.content_rect.width, self.content_rect.height
+    rl.draw_rectangle_rounded(self.content_rect, 0.03, 12, rl.Color(12, 22, 34, 245))
+
+    # Row 1: 4-button consolidated Easy Trip control strip (NO Park gate!)
+    gap = 18
+    bw = (w - 48 - gap * 3) / 4.0
+    bh = 82
+    by = y + 22
+    self._et_toggle_rect = rl.Rectangle(x + 24, by, bw, bh)
+    self._et_mode_rect = rl.Rectangle(x + 24 + (bw + gap), by, bw, bh)
+    self._et_voice_rect = rl.Rectangle(x + 24 + (bw + gap) * 2, by, bw, bh)
+    self._et_clear_rect = rl.Rectangle(x + 24 + (bw + gap) * 3, by, bw, bh)
+
+    et_on = bool(self.et_cfg.get('enabled'))
+    is_intent = self.et_cfg.get('mode') == 'intent'
+    v_on = bool(self.et_cfg.get('voice_intent_enabled'))
+    self._render_pill(self._et_toggle_rect, 'Easy Trip: ON' if et_on else 'Easy Trip: OFF', et_on, rl.Color(24, 168, 130, 255))
+    self._render_pill(self._et_mode_rect, 'Mode: INTENT' if is_intent else 'Mode: SHADOW', is_intent, rl.Color(217, 130, 32, 255))
+    self._render_pill(self._et_voice_rect, 'Voice: ON' if v_on else 'Voice: OFF', v_on, rl.Color(48, 130, 224, 255))
+    self._render_pill(self._et_clear_rect, 'Clear Dest', False, rl.Color(110, 52, 52, 255))
+
+    # Row 2: Big 1-tap Search bar (streets, Missouri businesses, ZIP, or lat, lon)
+    sy = by + bh + 20
+    self._et_search_rect = rl.Rectangle(x + 24, sy, w - 48, 86)
+    rl.draw_rectangle_rounded(self._et_search_rect, 0.14, 10, rl.Color(30, 62, 92, 255))
+    search_lbl = 'Search address, street, business, or ZIP…'
+    gui_label(rl.Rectangle(x + 52, sy, w - 104, 86), search_lbl, 34, rl.Color(210, 232, 248, 255), font_weight=FontWeight.BOLD)
+
+    # Row 3: Either Search Results pick-list OR Presets + Recents
     self.route_rows = []
-    title = rl.Rectangle(self.content_rect.x, self.content_rect.y, self.content_rect.width, 74)
-    gui_label(title, 'Saved destinations', 48, rl.WHITE)
-    if not self.route_presets:
-      hint = rl.Rectangle(self.content_rect.x, self.content_rect.y + 110, self.content_rect.width, 100)
-      gui_label(hint, 'No presets yet. Save a destination from the navigation page.', 32, rl.WHITE)
-    for index, preset in enumerate(self.route_presets):
-      row = rl.Rectangle(self.content_rect.x, self.content_rect.y + 110 + index * 105, self.content_rect.width, 88)
+    self._route_items = []
+    list_y = sy + 106
+    if self.search_active:
+      if self.route_busy:
+        gui_label(rl.Rectangle(x + 32, list_y + 10, w - 64, 60), self.route_message, 32, rl.Color(180, 220, 245, 255))
+      else:
+        for h_item in self.search_results[:5]:
+          self._route_items.append(h_item)
+    else:
+      for p in self._home_destinations():
+        self._route_items.append(p)
+      for r in (self.et_cfg.get('recents') or [])[:3]:
+        if len(self._route_items) >= 5:
+          break
+        if not any(abs(it['lat'] - r['lat']) < 1e-4 and abs(it['lon'] - r['lon']) < 1e-4 for it in self._route_items):
+          self._route_items.append({'name': r['name'], 'label': r['label'], 'lat': r['lat'], 'lon': r['lon'], 'tag': 'RECENT'})
+
+    row_h = 92
+    for idx, item in enumerate(self._route_items[:5]):
+      ry = list_y + idx * (row_h + 12)
+      if ry + row_h > y + h - 76:
+        break
+      row = rl.Rectangle(x + 24, ry, w - 48, row_h)
       self.route_rows.append(row)
-      rl.draw_rectangle_rounded(row, 0.12, 10, rl.Color(40, 47, 59, 255))
-      gui_label(row, str(preset.get('name', 'Destination'))[:48], 38, rl.WHITE)
-    note = rl.Rectangle(self.content_rect.x, self.content_rect.y + self.content_rect.height - 88, self.content_rect.width, 80)
-    gui_label(note, self.route_message or 'Tap a destination. New routes need internet; GPS tracks a loaded route locally.', 27, rl.WHITE)
+      rl.draw_rectangle_rounded(row, 0.12, 10, rl.Color(36, 48, 62, 255))
+      name_txt = str(item.get('name', 'Destination'))[:42]
+      dist_km = item.get('distance_km')
+      right_txt = f"{dist_km * 0.621371:.1f} mi" if isinstance(dist_km, (int, float)) else str(item.get('tag', ''))
+      sub_txt = str(item.get('label', ''))[:78]
+      gui_label(rl.Rectangle(row.x + 26, row.y + 8, row.width - 200, 44), name_txt, 34, rl.WHITE, font_weight=FontWeight.BOLD)
+      gui_label(rl.Rectangle(row.x + 26, row.y + 50, row.width - 52, 34), sub_txt, 24, rl.Color(175, 200, 220, 255))
+      if right_txt:
+        gui_label(rl.Rectangle(row.x + row.width - 180, row.y + 10, 154, 40), right_txt, 26, rl.Color(85, 215, 245, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
+
+    # Bottom status line
+    note_rect = rl.Rectangle(x + 28, y + h - 68, w - 56, 56)
+    gui_label(note_rect, self.route_message or self._et_summary_line(), 26, rl.Color(195, 222, 238, 255))
 
   def _render_left_column(self):
     rect = self.left_column_rect
@@ -304,26 +498,41 @@ class HomeLayout(Widget):
     subtitle = rl.Rectangle(rect.x + 44, rect.y + 75, rect.width - 88, 45)
     gui_label(subtitle, 'THE PHILLY FORK', 31, rl.Color(55, 213, 255, 255), font_weight=FontWeight.BOLD)
     hint = rl.Rectangle(rect.x + 44, rect.y + 118, rect.width - 88, 45)
-    gui_label(hint, 'Saved destinations - tap to navigate', 28, rl.Color(198, 221, 232, 255))
+    gui_label(hint, 'Easy Trip — tap a preset or EASY TRIP above', 28, rl.Color(198, 221, 232, 255))
     pulse_alpha = 145 + int(40 * (0.5 + 0.5 * math.sin(time.monotonic() * 1.2)))
     rl.draw_rectangle_rec(rl.Rectangle(rect.x + 44, rect.y + 170, rect.width - 88, 3),
                           rl.Color(25, 195, 245, pulse_alpha))
     self.home_route_rows = []
-    if not self.route_presets:
+    items = self._home_destinations()
+    if not items:
       empty = rl.Rectangle(rect.x + 44, rect.y + 195, rect.width - 88, 100)
-      gui_label(empty, 'No places saved yet. Add them from the navigation page.', 34, rl.WHITE)
-    for index, preset in enumerate(self.route_presets[:4]):
+      gui_label(empty, 'Tap EASY TRIP above to search any street or business.', 34, rl.WHITE)
+    et_on = bool(self.et_cfg.get('enabled'))
+    et_dest = str(self.et_cfg.get('destination_text') or '').strip().lower()
+    et_mode = 'INTENT' if self.et_cfg.get('mode') == 'intent' else 'SHADOW'
+    for index, preset in enumerate(items[:4]):
       row = rl.Rectangle(rect.x + 40, rect.y + 180 + index * 124, rect.width - 80, 108)
       self.home_route_rows.append(row)
-      rl.draw_rectangle_rounded(row, .1, 10, rl.Color(42, 184, 232, 180))
-      row_inset = rl.Rectangle(row.x + 2, row.y + 2, row.width - 4, row.height - 4)
-      rl.draw_rectangle_rounded(row_inset, .1, 10, rl.Color(18, 45, 71, 238))
-      name = rl.Rectangle(row.x + 32, row.y + 6, row.width - 64, 55)
+      is_active = et_on and et_dest == preset['name'].strip().lower()
+      border_col = rl.Color(42, 232, 165, 255) if is_active else rl.Color(42, 184, 232, 180)
+      fill_col = rl.Color(16, 66, 60, 245) if is_active else rl.Color(18, 45, 71, 238)
+      rl.draw_rectangle_rounded(row, .1, 10, border_col)
+      row_inset = rl.Rectangle(row.x + (4 if is_active else 2), row.y + (4 if is_active else 2),
+                               row.width - (8 if is_active else 4), row.height - (8 if is_active else 4))
+      rl.draw_rectangle_rounded(row_inset, .1, 10, fill_col)
+      name = rl.Rectangle(row.x + 32, row.y + 6, row.width - 250, 55)
       label = rl.Rectangle(row.x + 32, row.y + 56, row.width - 64, 42)
-      gui_label(name, str(preset.get('name', 'Destination'))[:35], 42, rl.WHITE, font_weight=FontWeight.BOLD)
-      gui_label(label, str(preset.get('label', ''))[:68], 27, rl.Color(215, 223, 234, 255))
-    note = rl.Rectangle(rect.x + 44, rect.y + rect.height - 108, rect.width - 88, 80)
-    gui_label(note, self.route_message or 'Routes calculate online; a loaded route tracks with comma GPS.', 27, rl.WHITE)
+      gui_label(name, preset['name'], 42, rl.WHITE, font_weight=FontWeight.BOLD)
+      if is_active:
+        badge = rl.Rectangle(row.x + row.width - 235, row.y + 14, 205, 38)
+        rl.draw_rectangle_rounded(badge, 0.35, 8, rl.Color(24, 168, 130, 255))
+        gui_label(badge, f'ACTIVE · {et_mode}', 22, rl.WHITE, font_weight=FontWeight.BOLD,
+                  alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+      gui_label(label, preset['label'][:68], 27, rl.Color(215, 223, 234, 255))
+    note_box = rl.Rectangle(rect.x + 38, rect.y + rect.height - 104, rect.width - 76, 74)
+    rl.draw_rectangle_rounded(note_box, 0.16, 8, rl.Color(14, 48, 62, 235) if et_on else rl.Color(20, 30, 44, 210))
+    gui_label(rl.Rectangle(note_box.x + 20, note_box.y, note_box.width - 40, note_box.height),
+              self.route_message or self._et_summary_line(), 27, rl.Color(195, 245, 225, 255) if et_on else rl.WHITE)
 
   def _render_right_column(self):
     exp_height = 125
@@ -347,7 +556,6 @@ class HomeLayout(Widget):
     alert_count = self.offroad_alert.refresh()
     alerts_present = alert_count > 0
 
-    # Show panels on transition from no alert/update to any alerts/update
     if not update_available and not alerts_present and self.current_state != HomeLayoutState.ROUTES:
       self._set_state(HomeLayoutState.HOME)
     elif update_available and ((not self._prev_update_available) or (not alerts_present and self.current_state == HomeLayoutState.ALERTS)):

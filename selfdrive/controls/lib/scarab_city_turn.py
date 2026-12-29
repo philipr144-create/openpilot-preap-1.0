@@ -330,14 +330,22 @@ class ScarabCityTurnIntent:
       if self.intent_distance > 85.0 or self.active_elapsed > 18.0:
         self.cancel('TURN_BUDGET_EXHAUSTED', block=True)
         return False
+      # Do not feed turnLeft/turnRight to Scarab while still driving straight inside
+      # a marked turn lane. Hold cue until near path bends or lane markings open.
+      try:
+        probs = list(model.laneLineProbs)
+        lanes_open = len(probs) >= 3 and all(_finite(x) for x in probs[1:3]) and max(probs[1:3]) < 0.25
+      except (AttributeError, TypeError, ValueError):
+        lanes_open = False
+      allow_cue = (self.near_path_frames >= 1) or (lanes_open and speed <= 12.0 * MPH)
       self.state = 'APPROACH'
-      self.reason = 'SCARAB_CONDITIONING_AWAIT_PATH'
+      self.reason = 'SCARAB_CONDITIONING_AWAIT_PATH' if allow_cue else 'APPROACH_HOLD_IN_LANE'
       self.turn_locked = False
       self.intent_path_acquired = False
-      self.cue_allowed = True
+      self.cue_allowed = allow_cue
       self.last_gates = dict(mode=self.mode, speed_mps=speed, signed_model_k=signed_model_k,
-                             near_path_frames=self.near_path_frames)
-      return True
+                             near_path_frames=self.near_path_frames, lanes_open=lanes_open)
+      return allow_cue
 
     # Count travel only after corroborated turn-in, never from stalk time.
     # A stop after the approach starts a new rollout under the same owner.
@@ -495,4 +503,4 @@ def scarab_capture_trim_limit(target, speed, capture_speed, normal_limit):
     return normal_limit
   speed_weight = max(0.0, min(1.0, (1.5 - abs(capture_speed - speed)) / 0.5))
   target_weight = max(0.0, min(1.0, (0.50 - abs(target)) / 0.20))
-  return normal_limit - max(0.0, normal_limit - 0.15) * speed_weight * target_weight
+  return normal_limit - max(0.0, normal_limit - 0.35) * speed_weight * target_weight

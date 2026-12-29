@@ -87,6 +87,6 @@ def road_curve_speed(curvature, comfort):
   These are optional comfort targets, not physical steering/braking limits.
   """
   import math
-  if not math.isfinite(curvature) or not .0018 <= curvature <= .12:
+  if not math.isfinite(curvature) or not .0030 <= curvature <= .12:
     return None
   return math.sqrt(comfort.map_lateral_accel / curvature)

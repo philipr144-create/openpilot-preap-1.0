@@ -1,0 +1,985 @@
+"""Non-destructive in-process Easy Trip bridge hosted inside existing `nap_mapd`.
+
+Design invariants:
+  - ZERO new standing daemons/processes (respects comma 3X 15-16 process cap).
+  - ZERO new C++ Params keys (config persists atomically to
+    `/data/nap_easy_trip_config.json`, matching `/data/nap_curve_comfort.json`).
+  - ZERO behavior change when disabled (default `enabled=False`,
+    `voice_intent_enabled=False`, `mode="shadow"`).
+  - Disabling Easy Trip cleanly reverts everything back to normal mode:
+    resets transient latches, clears voice prompts, and releases
+    `/dev/shm/nap_navigation_desire.json` ONLY if Easy Trip owned it.
+  - Online OSRM routing (Nominatim + router.project-osrm.org) runs in a
+    one-shot background thread when a destination is set and caches the route
+    to `/data/nap_easy_trip_route_cache.json` so the entire drive then runs
+    100% offline.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
+import urllib.parse
+import urllib.request
+
+DEFAULT_CONFIG_PATH = Path("/data/nap_easy_trip_config.json")
+DEFAULT_ROUTE_CACHE_PATH = Path("/data/nap_easy_trip_route_cache.json")
+DEFAULT_NAV_SNAPSHOT_PATH = Path("/dev/shm/nap_navigation_desire.json")
+PRESETS_PATH = Path("/data/nap_destination_presets.json")
+
+OSRM_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+HTTP_TIMEOUT_S = 10.0
+
+_LATLON_RE = re.compile(
+  r"^\s*([+-]?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d{1,3}(?:\.\d+)?)\s*$"
+)
+
+
+def default_config() -> Dict[str, Any]:
+  return {
+    "version": 1,
+    "enabled": False,
+    "voice_intent_enabled": False,
+    "mode": "shadow",  # "shadow" | "intent"
+    "destination_text": "",
+    "destination_lat": None,
+    "destination_lon": None,
+    "recents": [],
+    "prev_nav_maneuvers": None,
+    "updated_at": 0.0,
+  }
+
+
+def parse_latlon_query(text: str) -> Optional[Tuple[float, float]]:
+  """Parse offline `lat, lon` entry entered on the comma keyboard."""
+  m = _LATLON_RE.match(text or "")
+  if not m:
+    return None
+  lat = float(m.group(1))
+  lon = float(m.group(2))
+  if not (-85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0):
+    return None
+  return lat, lon
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+  try:
+    tmp.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+    os.replace(tmp, path)
+  finally:
+    try:
+      tmp.unlink(missing_ok=True)
+    except OSError:
+      pass
+
+
+def read_config(path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+  cfg = default_config()
+  try:
+    raw = path.read_text(encoding="utf-8")
+    if len(raw) > 8192:
+      return cfg
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+      return cfg
+    cfg["enabled"] = bool(data.get("enabled", False))
+    cfg["voice_intent_enabled"] = bool(data.get("voice_intent_enabled", False))
+    mode = str(data.get("mode", "shadow")).strip().lower()
+    cfg["mode"] = "intent" if mode == "intent" else "shadow"
+    cfg["destination_text"] = str(data.get("destination_text", ""))[:120]
+    lat = data.get("destination_lat")
+    lon = data.get("destination_lon")
+    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and math.isfinite(lat) and math.isfinite(lon):
+      if -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0:
+        cfg["destination_lat"] = float(lat)
+        cfg["destination_lon"] = float(lon)
+    ts = data.get("updated_at")
+    if isinstance(ts, (int, float)) and math.isfinite(ts):
+      cfg["updated_at"] = float(ts)
+    recs = data.get("recents")
+    if isinstance(recs, list):
+      clean_recs = []
+      for item in recs[:5]:
+        if isinstance(item, dict) and item.get("name"):
+          r_lat, r_lon = item.get("lat"), item.get("lon")
+          if isinstance(r_lat, (int, float)) and isinstance(r_lon, (int, float)) and math.isfinite(r_lat) and math.isfinite(r_lon):
+            clean_recs.append({
+              "name": str(item["name"])[:48],
+              "label": str(item.get("label") or item["name"])[:96],
+              "lat": float(r_lat),
+              "lon": float(r_lon),
+            })
+      cfg["recents"] = clean_recs
+    pnm = data.get("prev_nav_maneuvers")
+    if isinstance(pnm, bool):
+      cfg["prev_nav_maneuvers"] = pnm
+  except (OSError, ValueError, TypeError):
+    pass
+  return cfg
+
+
+def write_config(updates: Dict[str, Any], path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+  cfg = read_config(path)
+  if "enabled" in updates:
+    cfg["enabled"] = bool(updates["enabled"])
+  if "voice_intent_enabled" in updates:
+    cfg["voice_intent_enabled"] = bool(updates["voice_intent_enabled"])
+  if "mode" in updates:
+    cfg["mode"] = "intent" if str(updates["mode"]).strip().lower() == "intent" else "shadow"
+  if "destination_text" in updates:
+    text = str(updates["destination_text"] or "").strip()[:120]
+    cfg["destination_text"] = text
+    coords = parse_latlon_query(text)
+    if coords is not None:
+      cfg["destination_lat"], cfg["destination_lon"] = coords
+    elif not text:
+      cfg["destination_lat"] = None
+      cfg["destination_lon"] = None
+    else:
+      # Clear stale coordinates until the new address is geocoded
+      cfg["destination_lat"] = None
+      cfg["destination_lon"] = None
+  if "destination_lat" in updates and "destination_lon" in updates:
+    lat, lon = updates["destination_lat"], updates["destination_lon"]
+    if lat is None or lon is None:
+      cfg["destination_lat"] = None
+      cfg["destination_lon"] = None
+    elif -85.0 <= float(lat) <= 85.0 and -180.0 <= float(lon) <= 180.0:
+      cfg["destination_lat"] = float(lat)
+      cfg["destination_lon"] = float(lon)
+  if "recents" in updates and isinstance(updates["recents"], list):
+    cfg["recents"] = list(updates["recents"])[:5]
+  if "prev_nav_maneuvers" in updates:
+    v = updates["prev_nav_maneuvers"]
+    cfg["prev_nav_maneuvers"] = bool(v) if isinstance(v, bool) else None
+  cfg["updated_at"] = time.time()
+
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+  try:
+    tmp.write_text(json.dumps(cfg, indent=2, allow_nan=False), encoding="utf-8")
+    os.replace(tmp, path)
+  finally:
+    try:
+      tmp.unlink(missing_ok=True)
+    except OSError:
+      pass
+  return cfg
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+  p1, p2 = math.radians(lat1), math.radians(lat2)
+  dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+  a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+  return 2.0 * 6371000.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _project_onto_polyline(
+  lat: float,
+  lon: float,
+  polyline: list,
+) -> Optional[Tuple[float, float]]:
+  """Return `(route_progress_m, cross_track_m)` against `(lat, lon)` polyline."""
+  if len(polyline) < 2:
+    return None
+  best_xt = float("inf")
+  best_prog = 0.0
+  cum = 0.0
+  cos_lat = math.cos(math.radians(lat))
+  for i in range(len(polyline) - 1):
+    lat1, lon1 = polyline[i]
+    lat2, lon2 = polyline[i + 1]
+    ax = math.radians(lon1 - lon) * 6371000.0 * cos_lat
+    ay = math.radians(lat1 - lat) * 6371000.0
+    bx = math.radians(lon2 - lon) * 6371000.0 * cos_lat
+    by = math.radians(lat2 - lat) * 6371000.0
+    vx, vy = bx - ax, by - ay
+    vv = vx * vx + vy * vy
+    seg_d = math.sqrt(vv)
+    if vv < 1e-6:
+      t, xt = 0.0, math.hypot(ax, ay)
+    else:
+      t = max(0.0, min(1.0, -(ax * vx + ay * vy) / vv))
+      xt = math.hypot(ax + t * vx, ay + t * vy)
+    if xt < best_xt:
+      best_xt = xt
+      best_prog = cum + t * seg_d
+    cum += seg_d
+  if not math.isfinite(best_xt):
+    return None
+  return best_prog, best_xt
+
+
+def _polyline_from_osrm(osrm_route: dict) -> list:
+  geom = osrm_route.get("geometry")
+  if isinstance(geom, dict) and isinstance(geom.get("coordinates"), list):
+    out = []
+    for c in geom["coordinates"]:
+      if isinstance(c, (list, tuple)) and len(c) >= 2:
+        lon, lat = float(c[0]), float(c[1])
+        if -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0:
+          out.append((lat, lon))
+    return out
+  return []
+
+
+def fetch_online_osrm_route(
+  origin_lat: float,
+  origin_lon: float,
+  dest_text: str,
+  dest_lat: Optional[float] = None,
+  dest_lon: Optional[float] = None,
+  timeout_s: float = HTTP_TIMEOUT_S,
+) -> Tuple[dict, float, float, str]:
+  """Geocode (if needed) and fetch an OSRM driving route with full steps.
+
+  Returns `(osrm_route_dict, dest_lat, dest_lon, display_name)`.
+  """
+  headers = {"User-Agent": "NAP-EasyTrip/1.0 (openpilot Pre-AP)"}
+  label = dest_text.strip()
+  if dest_lat is None or dest_lon is None:
+    parsed = parse_latlon_query(label)
+    if parsed is not None:
+      dest_lat, dest_lon = parsed
+    else:
+      # Bias Nominatim around current location so local Missouri streets resolve first.
+      params = urllib.parse.urlencode({
+        "q": label,
+        "format": "json",
+        "limit": "1",
+        "viewbox": f"{origin_lon - 1.5},{origin_lat + 1.5},{origin_lon + 1.5},{origin_lat - 1.5}",
+      })
+      req = urllib.request.Request(f"{NOMINATIM_URL}?{params}", headers=headers)
+      with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        rows = json.loads(resp.read().decode("utf-8"))
+      if not rows:
+        raise ValueError(f"Address not found: {label}")
+      dest_lat = float(rows[0]["lat"])
+      dest_lon = float(rows[0]["lon"])
+      label = str(rows[0].get("display_name") or label).split(",", 1)[0][:60]
+
+  url = (
+    f"{OSRM_BASE_URL}/{origin_lon:.6f},{origin_lat:.6f};{dest_lon:.6f},{dest_lat:.6f}"
+    "?overview=full&geometries=geojson&steps=true"
+  )
+  req = urllib.request.Request(url, headers=headers)
+  with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+  routes = data.get("routes") or []
+  if data.get("code") != "Ok" or not routes:
+    raise ValueError(f"OSRM routing failed: {data.get('code')}")
+  return routes[0], dest_lat, dest_lon, label
+
+
+def record_recent(
+  name: str,
+  label: str,
+  lat: float,
+  lon: float,
+  path: Path = DEFAULT_CONFIG_PATH,
+) -> Dict[str, Any]:
+  """Save destination to top of the 5-item recents list in `nap_easy_trip_config.json`."""
+  cfg = read_config(path)
+  entry = {"name": str(name)[:48], "label": str(label)[:96], "lat": float(lat), "lon": float(lon)}
+  recs = [r for r in cfg.get("recents", []) if r.get("label") != entry["label"] and not (abs(r.get("lat", 999) - entry["lat"]) < 1e-4 and abs(r.get("lon", 999) - entry["lon"]) < 1e-4)]
+  recs.insert(0, entry)
+  return write_config(
+    {
+      "enabled": True,
+      "destination_text": entry["name"],
+      "destination_lat": entry["lat"],
+      "destination_lon": entry["lon"],
+      "recents": recs[:5],
+    },
+    path=path,
+  )
+
+
+def search_destinations(
+  query: str,
+  near_lat: Optional[float] = None,
+  near_lon: Optional[float] = None,
+  *,
+  geocode_db: Path = Path("/data/nap_maps/missouri_geocode.sqlite3"),
+  limit: int = 5,
+  allow_online: bool = True,
+) -> Tuple[list, str]:
+  """Return `(results, source)` for the on-device Easy Trip pick-list.
+
+  Checks `lat, lon` -> offline FTS5 Missouri streets+POIs+ZIPs -> online Nominatim.
+  """
+  q = (query or "").strip()
+  if not q:
+    return [], "empty"
+  coords = parse_latlon_query(q)
+  if coords is not None:
+    return [{
+      "name": f"{coords[0]:.4f}, {coords[1]:.4f}",
+      "label": f"Coordinates ({coords[0]:.5f}, {coords[1]:.5f})",
+      "lat": coords[0],
+      "lon": coords[1],
+      "distance_km": round(_haversine_m(near_lat, near_lon, coords[0], coords[1]) / 1000.0, 1) if (near_lat is not None and near_lon is not None) else None,
+      "source": "offline_coords",
+    }], "offline_coords"
+  try:
+    from openpilot.selfdrive.nap.offline_router import geocode_offline
+    hits = geocode_offline(q, near_lat=near_lat, near_lon=near_lon, geocode_db=geocode_db, limit=limit)
+    if hits:
+      return [{
+        "name": h["label"],
+        "label": h["display_name"],
+        "lat": h["lat"],
+        "lon": h["lon"],
+        "distance_km": round(h["distance_km"], 1) if (near_lat is not None and near_lon is not None) else None,
+        "source": "offline_poi" if h.get("is_poi") else "offline_street",
+      } for h in hits], "offline"
+  except Exception:
+    pass
+  if not allow_online:
+    return [], "offline_no_match"
+  try:
+    params = {"q": q, "format": "json", "limit": str(limit)}
+    if near_lat is not None and near_lon is not None:
+      params["viewbox"] = f"{near_lon - 1.5},{near_lat + 1.5},{near_lon + 1.5},{near_lat - 1.5}"
+    req = urllib.request.Request(
+      f"{NOMINATIM_URL}?{urllib.parse.urlencode(params)}",
+      headers={"User-Agent": "NAP-EasyTrip/1.0 (openpilot Pre-AP)"},
+    )
+    with urllib.request.urlopen(req, timeout=6.0) as resp:
+      rows = json.loads(resp.read().decode("utf-8"))
+    out = []
+    for row in rows[:limit]:
+      rlat, rlon = float(row["lat"]), float(row["lon"])
+      disp = str(row.get("display_name") or q)
+      out.append({
+        "name": disp.split(",", 1)[0][:48],
+        "label": disp[:96],
+        "lat": rlat,
+        "lon": rlon,
+        "distance_km": round(_haversine_m(near_lat, near_lon, rlat, rlon) / 1000.0, 1) if (near_lat is not None and near_lon is not None) else None,
+        "source": "online",
+      })
+    return out, "online" if out else "online_no_match"
+  except Exception:
+    return [], "offline_no_internet"
+
+
+def fetch_route_offline_first(
+  origin_lat: float,
+  origin_lon: float,
+  dest_text: str,
+  dest_lat: Optional[float] = None,
+  dest_lon: Optional[float] = None,
+  timeout_s: float = HTTP_TIMEOUT_S,
+  osm_db: Path = Path("/data/nap_maps/missouri.sqlite3"),
+  geocode_db: Path = Path("/data/nap_maps/missouri_geocode.sqlite3"),
+) -> Tuple[dict, float, float, str]:
+  """Offline-first geocoding + routing from `missouri.sqlite3`, with online fallback.
+
+  Returns `(osrm_route_dict, dest_lat, dest_lon, display_name)`.
+  """
+  label = dest_text.strip()
+  # 1. Resolve destination offline first (lat/lon -> offline FTS5 Missouri geocoder)
+  if dest_lat is None or dest_lon is None:
+    parsed = parse_latlon_query(label)
+    if parsed is not None:
+      dest_lat, dest_lon = parsed
+    else:
+      try:
+        from openpilot.selfdrive.nap.offline_router import geocode_offline
+        hits = geocode_offline(label, near_lat=origin_lat, near_lon=origin_lon, geocode_db=geocode_db, limit=1)
+        if hits:
+          dest_lat = float(hits[0]["lat"])
+          dest_lon = float(hits[0]["lon"])
+          label = str(hits[0]["display_name"])[:60]
+      except Exception:
+        pass
+
+  # 2. Try 100% offline A* routing straight from missouri.sqlite3
+  if dest_lat is not None and dest_lon is not None and osm_db.is_file():
+    try:
+      from openpilot.selfdrive.nap.offline_router import route_offline
+      route = route_offline(origin_lat, origin_lon, dest_lat, dest_lon, osm_db=osm_db, timeout_s=4.0)
+      return route, dest_lat, dest_lon, label
+    except Exception:
+      pass
+
+  # 3. Online fallback (Nominatim geocoding + public OSRM) only if offline couldn't resolve/route
+  return fetch_online_osrm_route(origin_lat, origin_lon, dest_text, dest_lat, dest_lon, timeout_s=timeout_s)
+
+
+class EasyTripBridge:
+  """Additive, fail-closed Easy Trip, DR pose, offline-first router, & nav-intent bridge."""
+
+  def __init__(
+    self,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    route_cache_path: Path = DEFAULT_ROUTE_CACHE_PATH,
+    nav_snapshot_path: Path = DEFAULT_NAV_SNAPSHOT_PATH,
+    map_dir: Path = Path("/data/nap_maps"),
+    route_fetcher: Optional[Callable[..., Tuple[dict, float, float, str]]] = None,
+  ):
+    self.config_path = Path(config_path)
+    self.route_cache_path = Path(route_cache_path)
+    self.nav_snapshot_path = Path(nav_snapshot_path)
+    self.map_dir = Path(map_dir)
+    self._route_fetcher = route_fetcher or fetch_route_offline_first
+    self._cfg_mtime: float = -1.0
+    self._cfg: Dict[str, Any] = default_config()
+    self._last_fix_mono: float = -1.0
+    self._voice_seq: int = 0
+    self._last_voice_prompt: str = ""
+    self._held_voice_prompt: str = ""
+    self._voice_hold_until: float = -1e9
+    self._last_good_rm: Optional[dict] = None
+    self._last_good_rm_mono: float = -1e9
+    self._off_route_since: Optional[float] = None
+    self._last_reroute_mono: float = -1e9
+    self._owns_nav_snapshot: bool = False
+    self._route_lock = threading.Lock()
+    self._fetching_route: bool = False
+    self._requested_dest_key: Optional[str] = None
+    self._active_dest_key: Optional[str] = None
+    self._route_status: str = "idle"
+    self._route_error: str = ""
+    self._route_polyline: list = []
+    self._pending_route: Optional[Tuple[str, str, dict, float, float]] = None
+    self.localizer = None
+    self.easy_trip = None
+    self.preflight: Dict[str, Any] = {}
+    self._init_engine()
+
+  def _init_engine(self) -> None:
+    try:
+      from openpilot.selfdrive.nap.noo_engine.dr_localizer import WheelYawFusionLocalizer
+      from openpilot.selfdrive.nap.noo_engine.easy_trip_feature import (
+        EasyTripFeature,
+        EasyTripMode,
+        preflight_check,
+      )
+      self.localizer = WheelYawFusionLocalizer()
+      self.easy_trip = EasyTripFeature(
+        mode=EasyTripMode.ANNOUNCE_ONLY,
+        enabled=False,
+        voice_intent_enabled=False,
+      )
+      self.preflight = preflight_check(map_dir=self.map_dir)
+    except Exception as exc:
+      self.localizer = None
+      self.easy_trip = None
+      self.preflight = {"ok": False, "warnings": [f"easy_trip_init_error: {exc}"]}
+
+  def _dest_key(self, cfg: Dict[str, Any]) -> str:
+    text = (cfg.get("destination_text") or "").strip()
+    lat, lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+    if text:
+      return text
+    if lat is not None and lon is not None:
+      return f"{lat:.5f},{lon:.5f}"
+    return ""
+
+  def _release_nav_snapshot(self, now_mono: float, reason: str) -> None:
+    """Release `/dev/shm/nap_navigation_desire.json` ONLY if Easy Trip owns it."""
+    if not self._owns_nav_snapshot:
+      return
+    self._owns_nav_snapshot = False
+    try:
+      _atomic_write_json(
+        self.nav_snapshot_path,
+        {
+          "enabled": False,
+          "route_active": False,
+          "route_state": "inactive",
+          "received_mono": now_mono,
+          "expires_mono": now_mono + 2.5,
+          "pause_reason": reason,
+        },
+      )
+    except OSError:
+      pass
+
+  def _publish_nav_snapshot(
+    self,
+    *,
+    now_mono: float,
+    status: Dict[str, Any],
+    fused_dr: Optional[dict],
+    road_match: Optional[dict],
+  ) -> None:
+    """Publish v4 nav snapshot matching `navigation_desire.read_navigation()`."""
+    if self.easy_trip is None or self.easy_trip.active_route is None or not status.get("active"):
+      self._release_nav_snapshot(now_mono, "No active Easy Trip route")
+      return
+    if not self._cfg["enabled"] or self._cfg["mode"] != "intent":
+      self._release_nav_snapshot(now_mono, "Easy Trip not in intent mode")
+      return
+    step_type = str(status.get("step_type") or "").strip()
+    if not step_type:
+      self._release_nav_snapshot(now_mono, "No upcoming maneuver")
+      return
+    rm = road_match or {}
+    fdr = fused_dr or {}
+    raw_dist = status.get("distance_m")
+    dist = float(raw_dist) if isinstance(raw_dist, (int, float)) and math.isfinite(raw_dist) else 999.0
+    raw_mod = str(status.get("step_modifier") or "").strip().lower()
+    norm_mod = "left" if raw_mod == "sharp left" else ("right" if raw_mod == "sharp right" else raw_mod)
+    primary_text = str(status.get("hud_banner") or f"{step_type.title()} {norm_mod}".strip())[:64]
+    # Use brief DR bridge for gps_age_s when actively fused (strictly fails if GNSS dead >2.5 s).
+    raw_gps_age = float(fdr.get("time_since_gnss_s") or 0.0)
+    if raw_gps_age > 2.5:
+      pub_gps_age = raw_gps_age
+    else:
+      # Actively DR-fused pose stays fresh across 2 Hz ticks (avoids 0.15 s sawtooth against 1.5 s gate).
+      src_age = float(fdr.get("source_age_s") or 0.0)
+      pub_gps_age = min(0.55, max(0.0, src_age))
+    # Bridge brief <=1.5 s no_road_match gaps across intersections using last valid road match.
+    proj_valid = bool(rm.get("valid", False))
+    path_ambig = bool(rm.get("path_ambiguous", False))
+    hdg_err = rm.get("heading_error_deg")
+    mt_err = rm.get("distance_m")
+    if proj_valid and not path_ambig:
+      self._last_good_rm = {"heading_error_deg": hdg_err, "distance_m": mt_err}
+      self._last_good_rm_mono = now_mono
+    elif self._last_good_rm is not None and 0.0 <= (now_mono - self._last_good_rm_mono) <= 2.0 and raw_gps_age <= 2.5:
+      proj_valid = True
+      path_ambig = False
+      hdg_err = self._last_good_rm["heading_error_deg"]
+      mt_err = self._last_good_rm["distance_m"]
+
+    payload = {
+      "version": 4,
+      "enabled": True,
+      "route_active": True,
+      "route_state": "active",
+      "route_id": str(status.get("route_id") or self.easy_trip.active_route.route_id)[:40],
+      "maneuver_id": str(status.get("step_maneuver_id") or "0")[:40],
+      "received_mono": round(now_mono, 3),
+      "expires_mono": round(now_mono + 2.5, 3),
+      "maneuver": {
+        "type": step_type,
+        "modifier": norm_mod,
+        "distance_m": round(max(0.0, dist), 1),
+        "primary_text": primary_text,
+      },
+      "position_quality": {
+        "projection_valid": proj_valid,
+        "path_ambiguous": path_ambig,
+        "heading_error_deg": float(hdg_err if hdg_err is not None else 999.0),
+        "match_error_m": float(mt_err if mt_err is not None else 999.0),
+        "gps_accuracy_m": max(1.0, float(fdr.get("sigma_pos_m") or 6.0)),
+        "gps_age_s": round(pub_gps_age, 3),
+      },
+    }
+    # Forward expected turn angle when available from active route step.
+    if self.easy_trip.active_route is not None:
+      mid = str(status.get("step_maneuver_id") or "")
+      for st in self.easy_trip.active_route.steps:
+        if st.maneuver_id == mid and st.branch_bearing_diff_deg is not None:
+          payload["turn_context"] = {"expected_angle_deg": round(float(st.branch_bearing_diff_deg), 1)}
+          break
+    blob = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+    if len(blob) <= 2048:
+      try:
+        _atomic_write_json(self.nav_snapshot_path, payload)
+        self._owns_nav_snapshot = True
+      except OSError:
+        pass
+
+  def _load_cached_route(self, dest_key: str) -> bool:
+    if self.easy_trip is None or not dest_key:
+      return False
+    try:
+      data = json.loads(self.route_cache_path.read_text(encoding="utf-8"))
+      if data.get("dest_key") == dest_key and isinstance(data.get("osrm_route"), dict):
+        route_id = f"et-{abs(hash(dest_key)) % 1000000}"
+        label = str(data.get("label") or dest_key)[:60]
+        self.easy_trip.start_osrm_route(route_id, label, data["osrm_route"])
+        self._route_polyline = _polyline_from_osrm(data["osrm_route"])
+        self._active_dest_key = dest_key
+        self._requested_dest_key = dest_key
+        self._route_status = "cached_offline_ready"
+        self._route_error = ""
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+      pass
+    return False
+
+  def _maybe_start_route_fetch(self, cfg: Dict[str, Any], fused_dr: Optional[dict], *, force: bool = False) -> None:
+    if self.easy_trip is None or not cfg["enabled"]:
+      return
+    dest_key = self._dest_key(cfg)
+    if not dest_key:
+      if self._active_dest_key is not None or self.easy_trip.active_route is not None:
+        self.easy_trip.cancel_route()
+      self._route_polyline = []
+      self._active_dest_key = None
+      self._requested_dest_key = None
+      self._route_status = "no_destination"
+      self._route_error = ""
+      return
+    if not force:
+      if dest_key == self._active_dest_key or dest_key == self._requested_dest_key:
+        return
+      if self._load_cached_route(dest_key):
+        return
+    if fused_dr is None or fused_dr.get("lat") is None or fused_dr.get("lon") is None:
+      self._route_status = "waiting_for_gps"
+      return
+    with self._route_lock:
+      if self._fetching_route:
+        return
+      self._fetching_route = True
+      self._requested_dest_key = dest_key
+      self._route_status = "fetching_osrm"
+      self._route_error = ""
+
+    o_lat, o_lon = float(fused_dr["lat"]), float(fused_dr["lon"])
+    d_text = str(cfg.get("destination_text") or "")
+    d_lat, d_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+
+    def worker() -> None:
+      try:
+        osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon)
+        try:
+          _atomic_write_json(
+            self.route_cache_path,
+            {
+              "dest_key": dest_key,
+              "label": label,
+              "dest_lat": r_lat,
+              "dest_lon": r_lon,
+              "fetched_at": time.time(),
+              "osrm_route": osrm_route,
+            },
+          )
+        except OSError:
+          pass
+        with self._route_lock:
+          self._pending_route = (dest_key, label, osrm_route, r_lat, r_lon)
+          self._route_status = "route_ready"
+          self._route_error = ""
+      except Exception as exc:
+        with self._route_lock:
+          self._route_status = "route_error"
+          self._route_error = str(exc)[:120]
+      finally:
+        with self._route_lock:
+          self._fetching_route = False
+
+    threading.Thread(target=worker, name="nap_osrm_fetch", daemon=True).start()
+
+  def _consume_pending_route(self) -> None:
+    pending = None
+    with self._route_lock:
+      if self._pending_route is not None:
+        pending = self._pending_route
+        self._pending_route = None
+    if pending is None or self.easy_trip is None or not self._cfg["enabled"]:
+      return
+    dest_key, label, osrm_route, r_lat, r_lon = pending
+    if dest_key != self._dest_key(self._cfg):
+      return
+    try:
+      route_id = f"et-{abs(hash(dest_key)) % 1000000}"
+      self.easy_trip.start_osrm_route(route_id, label, osrm_route)
+      self._route_polyline = _polyline_from_osrm(osrm_route)
+      self._active_dest_key = dest_key
+      self._route_status = "active"
+      self._route_error = ""
+      if self._cfg.get("destination_lat") is None or self._cfg.get("destination_lon") is None:
+        self._cfg["destination_lat"] = r_lat
+        self._cfg["destination_lon"] = r_lon
+    except Exception as exc:
+      self._route_status = "route_error"
+      self._route_error = str(exc)[:120]
+
+  def _refresh_config(self) -> Dict[str, Any]:
+    try:
+      mtime = self.config_path.stat().st_mtime
+    except OSError:
+      if self._cfg_mtime != -2.0:
+        self._cfg = default_config()
+        self._cfg_mtime = -2.0
+        self._sync_feature_config()
+      return self._cfg
+    if mtime != self._cfg_mtime:
+      self._cfg = read_config(self.config_path)
+      self._cfg_mtime = mtime
+      self._sync_feature_config()
+    return self._cfg
+
+  def _sync_feature_config(self) -> None:
+    if self.easy_trip is None:
+      return
+    from openpilot.selfdrive.nap.noo_engine.easy_trip_feature import EasyTripMode
+    was_enabled = self.easy_trip.enabled
+    now_enabled = self._cfg["enabled"]
+    self.easy_trip.set_enabled(now_enabled)
+    self.easy_trip.set_voice_intent_enabled(self._cfg["voice_intent_enabled"])
+    target_mode = (
+      EasyTripMode.INTENT_MODE
+      if self._cfg["mode"] == "intent"
+      else EasyTripMode.ANNOUNCE_ONLY
+    )
+    if self.easy_trip.mode != target_mode:
+      self.easy_trip.set_mode(target_mode)
+    if was_enabled and not now_enabled:
+      # Complete revert back to normal mode!
+      self.easy_trip.cancel_route()
+      self._route_polyline = []
+      self._active_dest_key = None
+      self._requested_dest_key = None
+      self._last_voice_prompt = ""
+      self._held_voice_prompt = ""
+      self._voice_hold_until = -1e9
+      self._last_good_rm = None
+      self._route_status = "disabled"
+      self._route_error = ""
+      self._release_nav_snapshot(time.monotonic(), "Easy Trip disabled")
+    self._sync_nav_maneuvers_param(now_enabled and self._cfg["mode"] == "intent")
+
+  def _sync_nav_maneuvers_param(self, want_on: bool) -> None:
+    """Auto-sync `NAPNavigationManeuvers` to Easy Trip Intent mode, restoring prior value."""
+    try:
+      from openpilot.common.params import Params
+      params = Params()
+      cur = bool(params.get_bool("NAPNavigationManeuvers"))
+      saved = self._cfg.get("prev_nav_maneuvers")
+      if want_on:
+        if saved is None:
+          self._cfg["prev_nav_maneuvers"] = cur
+          write_config({"prev_nav_maneuvers": cur}, path=self.config_path)
+          self._cfg_mtime = self.config_path.stat().st_mtime
+        if not cur:
+          params.put_bool("NAPNavigationManeuvers", True)
+      else:
+        if isinstance(saved, bool):
+          if cur != saved:
+            params.put_bool("NAPNavigationManeuvers", saved)
+          self._cfg["prev_nav_maneuvers"] = None
+          write_config({"prev_nav_maneuvers": None}, path=self.config_path)
+          self._cfg_mtime = self.config_path.stat().st_mtime
+    except Exception:
+      pass
+
+  def _build_fused_dr(
+    self,
+    *,
+    now_mono: float,
+    fix: Optional[dict],
+    speed_mps: float,
+    yaw_rate_cw: float,
+    selection: Optional[dict],
+  ) -> Optional[dict]:
+    if self.localizer is None:
+      return None
+    fused = self.localizer.predict(now_mono, max(0.0, speed_mps), yaw_rate_cw)
+    if fix is not None:
+      fix_mono = float(fix.get("mono") or now_mono)
+      if fix_mono > self._last_fix_mono:
+        self._last_fix_mono = fix_mono
+        lon, lat = fix["point"]
+        raw_src = str(fix.get("source") or "gpsLocation")
+        src = "tesla-can" if "tesla" in raw_src else "gpsLocation"
+        acc = fix.get("accuracy_m")
+        delay = fix.get("position_delay_s")
+        fused = self.localizer.update_gnss(
+          mono=fix_mono,
+          lat=float(lat),
+          lon=float(lon),
+          bearing_deg=fix.get("bearing_deg"),
+          speed_mps=max(0.0, float(fix.get("speed", speed_mps))),
+          source=src,
+          accuracy_m=float(acc) if isinstance(acc, (int, float)) else None,
+          latency_s=float(delay) if isinstance(delay, (int, float)) else None,
+        )
+    if not fused.valid or fused.lat is None or fused.lon is None:
+      return None
+    return {
+      "valid": True,
+      "source_mono": round(fused.mono, 3),
+      "source_age_s": round(max(0.0, now_mono - fused.mono), 3),
+      "lat": fused.lat,
+      "lon": fused.lon,
+      "heading_deg": round(fused.heading_deg, 2) if fused.heading_deg is not None else None,
+      "speed_mps": round(fused.speed_mps, 3),
+      "sigma_pos_m": round(fused.sigma_pos_m, 2),
+      "sigma_heading_deg": round(fused.sigma_heading_deg, 2),
+      "time_since_gnss_s": round(fused.time_since_gnss_s, 2),
+      "source": f"fused_dr:{fused.source}",
+      "last_gnss_status": fused.last_gnss_status,
+      "tesla_primary_reason": (selection or {}).get("reason"),
+    }
+
+  def update(
+    self,
+    *,
+    now_mono: float,
+    fix: Optional[dict],
+    selection: Optional[dict] = None,
+    speed_mps: Optional[float] = None,
+    yaw_rate_cw: float = 0.0,
+    road_match: Optional[dict] = None,
+    events: Optional[list] = None,
+    lat_active: bool = False,
+    steering_override: bool = False,
+    braking: bool = False,
+    physical_stalk_direction: int = 0,
+    vehicle_signal_direction: int = 0,
+  ) -> Tuple[Optional[dict], Dict[str, Any]]:
+    """Return additive `(fused_dr, easy_trip)` dicts for `nap_map_context.json`."""
+    cfg = self._refresh_config()
+    eff_speed = (
+      float(speed_mps)
+      if isinstance(speed_mps, (int, float)) and math.isfinite(speed_mps)
+      else float((fix or {}).get("speed") or 0.0)
+    )
+    fused_dr = self._build_fused_dr(
+      now_mono=now_mono,
+      fix=fix,
+      speed_mps=eff_speed,
+      yaw_rate_cw=yaw_rate_cw if math.isfinite(yaw_rate_cw) else 0.0,
+      selection=selection,
+    )
+
+    if not cfg["enabled"] or self.easy_trip is None:
+      self._release_nav_snapshot(now_mono, "Easy Trip disabled")
+      dest_text = cfg.get("destination_text") or ""
+      dest_lat, dest_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+      dest_distance_m = None
+      if dest_lat is not None and dest_lon is not None and fused_dr is not None:
+        dest_distance_m = round(_haversine_m(fused_dr["lat"], fused_dr["lon"], dest_lat, dest_lon), 1)
+      return fused_dr, {
+        "schema": "nap_easy_trip_v1",
+        "enabled": False,
+        "voice_intent_enabled": cfg["voice_intent_enabled"],
+        "mode": cfg["mode"],
+        "active": False,
+        "blinker_request": 0,
+        "desire": "none",
+        "voice_prompt": "",
+        "voice_prompt_seq": self._voice_seq,
+        "route_status": "disabled",
+        "route_error": "",
+        "destination": {
+          "text": dest_text,
+          "lat": dest_lat,
+          "lon": dest_lon,
+          "distance_m": dest_distance_m,
+        },
+        "hud_banner": "Easy Trip Off",
+        "preflight": self.preflight,
+      }
+
+    # Pick up finished OSRM fetch or kick off a new one when destination changes
+    self._consume_pending_route()
+    self._maybe_start_route_fetch(cfg, fused_dr)
+
+    dest_text = cfg.get("destination_text") or ""
+    dest_lat, dest_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+    dest_distance_m = None
+    if dest_lat is not None and dest_lon is not None and fused_dr is not None:
+      dest_distance_m = round(_haversine_m(fused_dr["lat"], fused_dr["lon"], dest_lat, dest_lon), 1)
+
+    # Consume nap_mapd's single road lock (no competing HMM matcher) and project
+    # onto the active OSRM route to get true along-route progress & cross-track.
+    unified_hmm = None
+    if isinstance(road_match, dict) and road_match.get("valid"):
+      rm_xt = road_match.get("distance_m")
+      prog_m = None
+      on_route = True
+      if self.easy_trip.active_route is not None and fused_dr is not None and len(self._route_polyline) >= 2:
+        proj = _project_onto_polyline(fused_dr["lat"], fused_dr["lon"], self._route_polyline)
+        if proj is not None:
+          prog_m, route_xt = proj
+          rm_xt = route_xt
+          _sigma = float((fused_dr or {}).get("sigma_pos_m") or 10.0)
+          _on_route_lim = max(35.0, min(55.0, _sigma * 2.5 + 15.0))
+          on_route = route_xt <= _on_route_lim
+      elif self.easy_trip.active_route is not None and fused_dr is not None and self.easy_trip.active_route.steps:
+        prog_m = 0.0
+      unified_hmm = {
+        "valid": True,
+        "ambiguous": bool(road_match.get("path_ambiguous", False)),
+        "way_id": road_match.get("way_id"),
+        "road_name": road_match.get("name"),
+        "cross_track_m": rm_xt,
+        "route_progress_m": prog_m,
+        "on_route": on_route,
+        "heading_error_deg": road_match.get("heading_error_deg"),
+      }
+
+    horizon = None
+    if events:
+      horizon = {
+        "controls": [
+          {"type": ev.get("type"), "distance_m": ev.get("distance_m")}
+          for ev in events[:6]
+          if isinstance(ev, dict) and ev.get("type") in ("stop", "traffic_signals", "give_way")
+        ]
+      }
+
+    status = self.easy_trip.step(
+      now=now_mono,
+      fused_dr=fused_dr,
+      unified_hmm=unified_hmm,
+      horizon=horizon,
+      speed_mps=max(0.0, eff_speed),
+      lat_active=lat_active,
+      driver_steering_override=steering_override,
+      driver_braking=braking,
+      physical_stalk_direction=physical_stalk_direction,
+      vehicle_signal_direction=vehicle_signal_direction,
+    )
+
+    # Hold each non-empty voice prompt for 2.5 s so SpokenAudio's polling never misses a 1-tick cue.
+    # SpokenAudio deduplicates strictly by `voice_prompt_seq`, so holding never repeats speech!
+    prompt = str(status.get("voice_prompt") or "")
+    if prompt and cfg["voice_intent_enabled"]:
+      if prompt != self._last_voice_prompt or now_mono >= self._voice_hold_until:
+        self._voice_seq += 1
+        self._last_voice_prompt = prompt
+      self._held_voice_prompt = prompt
+      self._voice_hold_until = now_mono + 2.5
+    elif now_mono < self._voice_hold_until and cfg["voice_intent_enabled"]:
+      prompt = self._held_voice_prompt
+    else:
+      prompt = ""
+      self._held_voice_prompt = ""
+      self._last_voice_prompt = ""
+
+    # Auto-reroute from current fused position if persistently off_route (e.g., stale cache or missed turn).
+    if status.get("off_route") and cfg["enabled"] and fused_dr is not None and self._dest_key(cfg):
+      if self._off_route_since is None:
+        self._off_route_since = now_mono
+      elif (now_mono - self._off_route_since) >= 6.0 and (now_mono - self._last_reroute_mono) >= 15.0:
+        self._last_reroute_mono = now_mono
+        self._off_route_since = now_mono
+        self._maybe_start_route_fetch(cfg, fused_dr, force=True)
+    else:
+      self._off_route_since = None
+
+    self._publish_nav_snapshot(now_mono=now_mono, status=status, fused_dr=fused_dr, road_match=road_match)
+
+    out = dict(status)
+    out["schema"] = "nap_easy_trip_v1"
+    out["voice_prompt"] = prompt
+    out["voice_prompt_seq"] = self._voice_seq
+    out["route_status"] = self._route_status
+    out["route_error"] = self._route_error
+    out["destination"] = {
+      "text": dest_text,
+      "lat": dest_lat,
+      "lon": dest_lon,
+      "distance_m": dest_distance_m,
+    }
+    out["preflight"] = self.preflight
+    return fused_dr, out

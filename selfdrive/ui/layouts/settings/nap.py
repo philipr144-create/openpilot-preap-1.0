@@ -31,10 +31,23 @@ from server.phone_navigation.tesla_gps_assist import enabled as tesla_gps_enable
 from opendbc.car.tesla.preap.nap_params import NAPParamKeys, DEFAULTS
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.nap.spoken_status_v2 import read_enabled as read_spoken_enabled, write_enabled as write_spoken_enabled
+try:
+  from openpilot.selfdrive.nap.easy_trip_bridge import (
+    read_config as read_easy_trip_config,
+    write_config as write_easy_trip_config,
+    record_recent as record_easy_trip_recent,
+    search_destinations as search_easy_trip_destinations,
+  )
+except Exception:
+  read_easy_trip_config = None
+  write_easy_trip_config = None
+  record_easy_trip_recent = None
+  search_easy_trip_destinations = None
 from openpilot.selfdrive.ui.onroad.vision_leads import read_enabled as read_vision_leads, write_enabled as write_vision_leads
 from opendbc.car.tesla.preap.lead_closing_assist import (
   read_lead_closing_assist, write_lead_closing_assist,
   read_fast_lead_lift, write_fast_lead_lift,
+  read_auto_speed_limit, write_auto_speed_limit,
 )
 
 
@@ -107,6 +120,56 @@ class NAPLayout(Widget):
     """Build all list items organized into sections."""
     self._all_items = []
     self._toggle_map = {}  # param_key -> ListItem (for refresh)
+
+    # ── Section 0: Easy Trip (Nav on OP) — synced with Home EASY TRIP screen ──
+    if read_easy_trip_config is not None:
+      et_cfg = read_easy_trip_config()
+      self._all_items.append(section_header_item("Easy Trip (Nav on OP)"))
+      self._easy_trip_toggle = toggle_item(
+        "Easy Trip Mode",
+        "Supervised trip guidance (right-lane exits only, no auto lane changes). Changeable anytime.",
+        initial_state=et_cfg["enabled"],
+        callback=self._on_easy_trip_enabled,
+      )
+      self._easy_trip_toggle.action_item.set_enabled(True)
+      self._all_items.append(self._easy_trip_toggle)
+
+      self._easy_trip_mode_buttons = multiple_button_item(
+        "Easy Trip Behavior",
+        "Shadow announces only. Intent enables blinker pulses, active-route city turns & right-lane exits (auto-syncs maneuvers).",
+        buttons=["Shadow", "Intent"],
+        button_width=220,
+        selected_index=1 if et_cfg["mode"] == "intent" else 0,
+        callback=self._on_easy_trip_mode,
+      )
+      self._easy_trip_mode_buttons.action_item.set_enabled(True)
+      self._all_items.append(self._easy_trip_mode_buttons)
+
+      self._easy_trip_voice_toggle = toggle_item(
+        "Speak Nav Intent",
+        "Speaks driving intent (e.g. 'Driver, check blind spot.' before automated blinkers). Separate from Spoken Control Status.",
+        initial_state=et_cfg["voice_intent_enabled"],
+        callback=self._on_easy_trip_voice_intent,
+      )
+      self._easy_trip_voice_toggle.action_item.set_enabled(True)
+      self._all_items.append(self._easy_trip_voice_toggle)
+
+      self._easy_trip_dest_keyboard = Keyboard(max_text_size=80)
+      self._easy_trip_dest_btn = button_item(
+        "Destination",
+        self._get_easy_trip_dest_text,
+        description="Search street, Missouri business, ZIP, or lat, lon. For full pick-list & presets tap EASY TRIP on the home screen.",
+        callback=self._on_easy_trip_dest_click,
+      )
+      self._all_items.append(self._easy_trip_dest_btn)
+
+      self._easy_trip_clear_btn = button_item(
+        "Clear Destination",
+        "Clear",
+        description="Clears only the saved Easy Trip destination.",
+        callback=self._on_easy_trip_clear_dest,
+      )
+      self._all_items.append(self._easy_trip_clear_btn)
 
     # ── Section 1: Pre-AP Driving Features ──
     self._all_items.append(section_header_item("Pre-AP Driving Features"))
@@ -244,6 +307,15 @@ class NAPLayout(Widget):
       "from neutral. Keep off for gentler engagement transitions. Changes apply during a trip.",
     )
 
+    self._auto_speed_limit_toggle = toggle_item(
+      "Auto Speed Limit (MPP)",
+      "Automatically update set speed to map speed limits (preserving your stalk offset) in both Normal and Experimental mode. "
+      "Also gates Anticipatory Speed Limits. Turn off for manual stalk control only. Changes apply during a trip.",
+      initial_state=read_auto_speed_limit(),
+      callback=self._on_auto_speed_limit,
+    )
+    self._all_items.append(self._auto_speed_limit_toggle)
+
     self._lead_closing_assist_toggle = toggle_item(
       "Lead Closing Rate Assist",
       "Anticipates lead vehicle deceleration by applying early regenerative braking when closing fast (closing speed >= 4 mph), reducing latency before stopping.",
@@ -263,9 +335,9 @@ class NAPLayout(Widget):
     follow_dist = self._params.get(NAPParamKeys.FOLLOW_DISTANCE, return_default=True)
     self._follow_buttons = multiple_button_item(
       "Follow Distance",
-      "Follow gap varies with speed. At 70 mph, 1 targets about 26 m and 7 about 80 m. Overridden by cruise stalk if present.",
-      buttons=["1", "2", "3", "4", "5", "6", "7"],
-      button_width=80,
+      "Time gap + 4.5 m stopped gap (speed-dependent). At 30 mph: 46–120 ft · at 60 mph: 76–226 ft. Personality sets accel/jerk only.",
+      buttons=["0.7s", "0.95s", "1.2s", "1.5s", "1.8s", "2.1s", "2.4s"],
+      button_width=95,
       selected_index=max(0, min(6, follow_dist - 1)),
       callback=self._on_follow_distance,
     )
@@ -655,6 +727,10 @@ class NAPLayout(Widget):
     pct = 100. * value['engaged'] / total if total else 0.
     return f"{pct:.1f}% · {value['engaged']:,.0f} mi"
 
+  def _on_auto_speed_limit(self, enabled):
+    write_auto_speed_limit(enabled)
+    self._auto_speed_limit_toggle.action_item.set_state(read_auto_speed_limit())
+
   def _on_lead_closing_assist(self, enabled):
     write_lead_closing_assist(enabled)
     self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
@@ -690,11 +766,62 @@ class NAPLayout(Widget):
       set_tesla_gps_enabled(enabled)
     self._tesla_gps_toggle.action_item.set_state(tesla_gps_enabled())
 
+  def _on_easy_trip_enabled(self, enabled):
+    if write_easy_trip_config is not None:
+      write_easy_trip_config({"enabled": bool(enabled)})
+
+  def _on_easy_trip_mode(self, index: int):
+    if write_easy_trip_config is not None:
+      write_easy_trip_config({"mode": "intent" if index == 1 else "shadow"})
+
+  def _on_easy_trip_voice_intent(self, enabled):
+    if write_easy_trip_config is not None:
+      write_easy_trip_config({"voice_intent_enabled": bool(enabled)})
+
+  def _get_easy_trip_dest_text(self) -> str:
+    if read_easy_trip_config is None:
+      return "Unavailable"
+    text = read_easy_trip_config().get("destination_text") or ""
+    return text[:24] if text else "Not set"
+
+  def _on_easy_trip_dest_click(self):
+    if read_easy_trip_config is None:
+      return
+    self._easy_trip_dest_keyboard.reset(min_text_size=1)
+    self._easy_trip_dest_keyboard.set_title("Street, business, ZIP, or lat, lon")
+    self._easy_trip_dest_keyboard.set_text("")
+    self._easy_trip_dest_keyboard.set_callback(self._on_easy_trip_dest_submit)
+    gui_app.push_widget(self._easy_trip_dest_keyboard)
+
+  def _on_easy_trip_dest_submit(self, result: DialogResult):
+    if result != DialogResult.CONFIRM or write_easy_trip_config is None:
+      return
+    text = (self._easy_trip_dest_keyboard.text or "").strip()
+    if not text:
+      return
+    if search_easy_trip_destinations is not None and record_easy_trip_recent is not None:
+      hits, _ = search_easy_trip_destinations(text, limit=1, allow_online=True)
+      if hits:
+        h = hits[0]
+        record_easy_trip_recent(h["name"], h["label"], h["lat"], h["lon"])
+        return
+    write_easy_trip_config({"enabled": True, "destination_text": text})
+
+  def _on_easy_trip_clear_dest(self):
+    if write_easy_trip_config is not None:
+      write_easy_trip_config({"destination_text": "", "destination_lat": None, "destination_lon": None})
+
   def _refresh_toggles(self):
     """Sync all toggle states from params (handles external changes)."""
+    if read_easy_trip_config is not None and hasattr(self, "_easy_trip_toggle"):
+      et_cfg = read_easy_trip_config()
+      self._easy_trip_toggle.action_item.set_state(et_cfg["enabled"])
+      self._easy_trip_voice_toggle.action_item.set_state(et_cfg["voice_intent_enabled"])
+      self._easy_trip_mode_buttons.action_item.set_selected_button(1 if et_cfg["mode"] == "intent" else 0)
     self._tesla_gps_toggle.action_item.set_state(tesla_gps_enabled())
     self._tesla_gps_toggle.action_item.set_enabled(self._can_change_tesla_gps_assist())
     self._vision_leads_toggle.action_item.set_state(read_vision_leads())
+    self._auto_speed_limit_toggle.action_item.set_state(read_auto_speed_limit())
     self._lead_closing_assist_toggle.action_item.set_state(read_lead_closing_assist())
     self._fast_pedal_lift_toggle.action_item.set_state(read_fast_lead_lift())
     self._spoken_status_toggle.action_item.set_state(read_spoken_enabled())

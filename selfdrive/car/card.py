@@ -163,6 +163,11 @@ class Car:
     self.is_metric = self.params.get_bool("IsMetric")
     self.experimental_mode = self.params.get_bool("ExperimentalMode")
     self.low_speed_handoff = self.params.get_bool("NAPLowSpeedHandoff")
+    try:
+      from opendbc.car.tesla.preap.lead_closing_assist import read_auto_speed_limit
+      self.auto_speed_limit = read_auto_speed_limit()
+    except Exception:
+      self.auto_speed_limit = True
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
@@ -177,6 +182,7 @@ class Car:
     if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and self.CP.openpilotLongitudinalControl
         and not self.CP.pcmCruise):
       self.CI.CS.engagement.set_model_cruise(self.experimental_mode)
+      self.CI.CS.engagement.set_auto_speed_limit(getattr(self, 'auto_speed_limit', True))
       self.CI.CS.engagement.low_speed_handoff = getattr(self, 'low_speed_handoff', False)
     CS = self.CI.update(can_list)
 
@@ -325,6 +331,11 @@ class Car:
       pass
     while not evt.is_set():
       self.low_speed_handoff = self.params.get_bool("NAPLowSpeedHandoff")
+      try:
+        from opendbc.car.tesla.preap.lead_closing_assist import read_auto_speed_limit
+        self.auto_speed_limit = read_auto_speed_limit()
+      except Exception:
+        pass
       self.is_metric = self.params.get_bool("IsMetric")
       self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
       if speech is not None:

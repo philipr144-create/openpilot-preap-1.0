@@ -186,8 +186,8 @@ def navigation_request_valid(request, now, allow_release=False):
 
 # Observed factory flash gaps are about .5 s. This bound only bridges those
 # gaps for an already observed synthetic signal with a continuously fresh ack.
-NAV_SIGNAL_DARK_MAX_S = .8
-NAV_SIGNAL_ACK_MAX_S = .25
+NAV_SIGNAL_DARK_MAX_S = 1.0
+NAV_SIGNAL_ACK_MAX_S = .40
 
 
 def navigation_signal_matches(cs, request, now):
@@ -222,7 +222,7 @@ def navigation_source_valid(state, now):
           and 0<state['expires_mono']-state['received_mono']<=3.
           and isinstance(q,dict) and q.get('projection_valid') is True and q.get('path_ambiguous') is False
           and all(type(q.get(k)) in (int,float) and math.isfinite(q[k]) and 0<=q[k]<=limit
-                  for k,limit in (('heading_error_deg',20.),('match_error_m',15.),('gps_accuracy_m',20.),('gps_age_s',1.5)))
+                  for k,limit in (('heading_error_deg',20.),('match_error_m',15.),('gps_accuracy_m',28.),('gps_age_s',1.5)))
           and q['gps_accuracy_m']>0 and q['gps_age_s']+now-state['received_mono']<1.5)
 
 

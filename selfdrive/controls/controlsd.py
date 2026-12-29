@@ -233,7 +233,7 @@ class Controls:
     cs_brake = bool(CS.brakePressed or (is_preap and getattr(CS, 'brake', 0.0) > 0.0))
     scarab = (is_preap and self.CP.openpilotLongitudinalControl
               and not self.CP.pcmCruise and self.sm['selfdriveState'].experimentalMode)
-    if scarab:
+    if scarab and self.LoC.grade_ff > 0.0 and (long_plan.shouldStop or model_v2.action.shouldStop or long_plan.aTarget <= -0.50):
       self.LoC.grade_ff = 0.0
     cruise_capture_speed = None
     if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
@@ -256,7 +256,7 @@ class Controls:
     self.nap_hill_feedback_was_active = bool(CC.longActive)
     hill_load_accel = None
     grade_accel = None
-    if (not scarab and self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
+    if (self.nap_hill_feedback_enabled and self.nap_hill_feedback_armed
         and CC.longActive and not CS.gasPressed and not cs_brake
         and CS.vEgo >= 8.0
         and self.calibrated_pose is not None
@@ -283,7 +283,7 @@ class Controls:
     actuators.accel = float(self.LoC.update(
       CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
       cruise_capture_speed=cruise_capture_speed, hill_load_accel=hill_load_accel,
-      grade_accel=grade_accel, scarab_capture_speed=scarab_capture_speed,
+      grade_accel=grade_accel, scarab_capture_speed=None,
       personality=self.sm['selfdriveState'].personality))
 
     # Steering PID loop and lateral MPC
@@ -330,8 +330,41 @@ class Controls:
       CC.latActive,
       CS.steeringPressed or getattr(CS, "steeringDisengage", False),
       dt=DT_CTRL,
-      enabled=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"),
+      enabled=False,  # Disabled pending exit-safe Phase 2 verification
     )
+
+    # Passive low-speed blinker smoothing (0-6.7 mph, pre-turn only):
+    # Softens small limit-line turn-in/snap-straight twitches that trip Tesla's
+    # stalk cancel cam, without zeroing slight alignment maneuvers or adding lag
+    # to real launches/exits.
+    raw_bl_k = float(new_desired_curvature)
+    if (self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
+        and CC.latActive
+        and one_blinker
+        and not CS.steeringPressed
+        and not getattr(CS, "steeringDisengage", False)
+        and abs(CS.steeringTorque) < 1.5
+        and 0.0 <= CS.vEgo < 3.0
+        and abs(self.desired_curvature) < 0.026
+        and abs(CS.steeringAngleDeg) < 35.0
+        and math.isfinite(raw_bl_k)):
+      prev_bl_k = getattr(self, "_blinker_lowspd_curv", raw_bl_k)
+      w_v = max(0.0, min(1.0, (3.0 - CS.vEgo) / 1.2))
+      tau = 0.05 + 0.35 * w_v  # 0.40 s <= 4 mph, tapering to 0.05 s at 6.7 mph
+      filt_k = prev_bl_k + (DT_CTRL / (tau + DT_CTRL)) * (raw_bl_k - prev_bl_k)
+      self._blinker_lowspd_curv = filt_k
+      # Smoothly release smoothing across |k| = 0.018 -> 0.026 (no step edge at launch)
+      ak = abs(raw_bl_k)
+      if ak <= 0.018:
+        blend = 1.0
+      elif ak >= 0.026:
+        blend = 0.0
+      else:
+        t_r = (ak - 0.018) / 0.008
+        blend = 1.0 - (t_r * t_r * (3.0 - 2.0 * t_r))
+      new_desired_curvature = raw_bl_k + blend * (filt_k - raw_bl_k)
+    else:
+      self._blinker_lowspd_curv = raw_bl_k
 
     decision = getattr(self.navigation_turn_commit, 'decision', None)
     ctrl_now = time.monotonic()
@@ -514,7 +547,7 @@ class Controls:
       city_turn_path=city_turn_path,
       model=model_v2,
       dt=DT_CTRL,
-      enabled=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and not scarab and not city_turn_path),
+      enabled=(self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and not scarab),
     )
 
     # Optional tracking correction, before all ordinary curvature/actuator limits.
@@ -653,7 +686,7 @@ class Controls:
 
       # Only a current, paired, model-owned turn may soften new wind-in.
       # Leave the model path and longitudinal curvature preview untouched.
-      if (not scarab and self.nap_city_turns_enabled and not cs_brake
+      if (self.nap_city_turns_enabled and not cs_brake
           and not CS.leftBlindspot and not CS.rightBlindspot):
         new_desired_curvature = soften_city_entry(
           new_desired_curvature, self.desired_curvature, CS.vEgo, tracking_plan,
@@ -695,6 +728,9 @@ class Controls:
     # unwinding steering mid-corner and tripping the blinker stalk cancel cam.
     if (not scarab and not city_turn_path
         and CC.latActive
+        and not CS.steeringPressed
+        and not getattr(CS, "steeringDisengage", False)
+        and abs(CS.steeringTorque) < 1.5
         and nap_turn_speed_mph < 25.0
         and (one_blinker or self.nap_turn_rate_assist_active)
         and abs(self.desired_curvature) >= 0.012
@@ -723,9 +759,29 @@ class Controls:
     lat_delay = self.sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
     actuators.curvature = self.desired_curvature
+    driver_handover = False
+    motion_shaping_limited = False
+    if self.CP.carFingerprint == "TESLA_MODEL_S_PREAP" and self.sm["selfdriveState"].active:
+      try:
+        from opendbc.car.lateral import get_max_angle_vm
+        from opendbc.car.tesla.values import CarControllerParams
+        co_ang = self.sm["carOutput"].actuatorsOutput.steeringAngleDeg
+        v_raw = max(float(getattr(CS, "vEgoRaw", CS.vEgo)), 1.0)
+        max_lim = min(359.0, get_max_angle_vm(v_raw, self.VM, CarControllerParams) - 1.5)
+        inside_hw = math.isfinite(co_ang) and abs(co_ang) < max_lim
+        driver_handover = (inside_hw and abs(co_ang - CS.steeringAngleDeg) < 0.5
+                           and abs(CS.steeringTorque) >= 1.0)
+        est_des = math.degrees(self.VM.get_steer_from_curvature(-self.desired_curvature, CS.vEgo, lp.roll)) + lp.angleOffsetDeg
+        motion_shaping_limited = (inside_hw and speed_mph < 25.0
+                                  and self.steer_limited_by_safety
+                                  and abs(est_des - co_ang) <= 14.0)
+      except Exception:
+        pass
     steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
                                                        self.steer_limited_by_safety, self.desired_curvature,
-                                                       curvature_limited, lat_delay)
+                                                       curvature_limited, lat_delay,
+                                                       driver_handover=driver_handover,
+                                                       motion_shaping_limited=motion_shaping_limited)
     actuators.torque = float(steer)
     actuators.steeringAngleDeg = float(steeringAngleDeg)
 

@@ -1,4 +1,20 @@
-"""Rear-axle swept-path and stop-bar L-entry shaping for low-speed turns."""
+"""Rear-axle swept-path and L-entry shaping for low-speed turns.
+
+Offline candidate addressing 2026-12-25 rolling left-turn shortcutting:
+  - Previously, LowSpeedTurnGeometry._entry_ceiling() only shaped rolling RIGHT
+    turns (turn_sign > 0) and returned full apex_limit immediately on rolling
+    LEFT turns (turn_sign < 0), letting the model cut a diagonal sweeping arc
+    across the intersection (seen on 61b--51, 61c--55, 61c--04) while stopped
+    left turns (61c--27, 61c--30, 61d--03) rolled out more squarely.
+  - Adds rolling LEFT L-entry shaping (not self.from_stop and turn_sign < 0):
+    starts with a gentle ceiling (0.018 at low speed tapering to 0.010 at >=15 mph)
+    and rolls forward 1.2-5.2 m (or 8-24 deg yaw) before releasing to full lock.
+  - Keeps stopped-turn shaping conservative (only mildly tighter than live so
+    stopped left turns that already behave well are not delayed across traffic).
+  - Also raises the post-clamp catch-up rate (0.25 -> 0.40 1/m/s) so the wheel
+    smoothly cuts in once rolled into the intersection.
+"""
+from __future__ import annotations
 import math
 
 from openpilot.common.constants import CV
@@ -55,11 +71,8 @@ class LowSpeedTurnGeometry:
   unwinding (curvature magnitude decreasing toward zero) unmodified.
   """
 
-  ENABLE_SPEED_MPH = 22.0
+  ENABLE_SPEED_MPH = 25.0
   DEFAULT_WHEELBASE_M = 2.96
-  # Curb/oncoming-lane swept-path limits at intersection entry (L = 2.96 m):
-  #   Right entry: 0.47 m rear off-tracking -> ~0.1047 m^-1 (R >= 9.55 m)
-  #   Left entry:  0.42 m rear off-tracking -> ~0.0940 m^-1 (R >= 10.64 m)
   RIGHT_MAX_OFFTRACK_M = 0.47
   LEFT_MAX_OFFTRACK_M = 0.42
 
@@ -69,6 +82,25 @@ class LowSpeedTurnGeometry:
   RELEASE_CURVATURE = 0.005
   ENTRY_RELEASE_START_YAW = math.radians(18.0)
   ENTRY_RELEASE_END_YAW = math.radians(36.0)
+
+  # Rolling left L-entry rollout parameters (prevent sweeping diagonal shortcut):
+  ROLLING_LEFT_START_CURV_LOW = 0.018    # <= ~6.7 mph (3.0 m/s)
+  ROLLING_LEFT_START_CURV_HIGH = 0.010   # >= ~15.7 mph (7.0 m/s)
+  ROLLING_LEFT_DIST_START_M = 1.2
+  ROLLING_LEFT_DIST_END_M = 5.2
+  ROLLING_LEFT_YAW_START_DEG = 8.0
+  ROLLING_LEFT_YAW_END_DEG = 24.0
+
+  # Conservative stop-bar L-entry rollout (stopped turns already roll out better):
+  STOP_LEFT_START_CURV = 0.024
+  STOP_LEFT_ROLLOUT_START_M = 0.5
+  STOP_LEFT_ROLLOUT_END_M = 3.0
+  STOP_RIGHT_START_CURV = 0.026
+  STOP_RIGHT_ROLLOUT_START_M = 0.4
+  STOP_RIGHT_ROLLOUT_END_M = 2.4
+  STOP_YAW_START_DEG = 8.0
+  STOP_YAW_END_DEG = 22.0
+  RELEASE_RATE_PER_S = 0.40
 
   def __init__(self, wheelbase: float = DEFAULT_WHEELBASE_M):
     self.wheelbase = wheelbase if math.isfinite(wheelbase) and wheelbase > 0.5 else self.DEFAULT_WHEELBASE_M
@@ -90,8 +122,6 @@ class LowSpeedTurnGeometry:
   def _max_apex_curvature(self, turn_sign: int, v_ego: float) -> float:
     max_offtrack = self.LEFT_MAX_OFFTRACK_M if turn_sign < 0 else self.RIGHT_MAX_OFFTRACK_M
     base_limit = rear_offtrack_curvature_limit(self.wheelbase, max_offtrack)
-    # Once past the entry curb/stop-bar (>= 35 deg rotated), allow slightly tighter finish lock
-    # for compact urban lanes while still blocking extreme >0.112 spikes.
     finish_blend = _smoothstep(math.radians(35.0), math.radians(60.0), self.turn_yaw)
     tight_allowance = (0.011 if turn_sign < 0 else 0.007) * finish_blend
     parking_allowance = 0.012 * _clamp((1.5 - v_ego) / 1.5, 0.0, 1.0) if (v_ego < 1.5 and self.turn_yaw >= math.radians(35.0)) else 0.0
@@ -103,9 +133,24 @@ class LowSpeedTurnGeometry:
   def _entry_ceiling(self, turn_sign: int, v_ego: float) -> tuple[float, float]:
     apex_limit = self._max_apex_curvature(turn_sign, v_ego)
     if not self.from_stop:
+      if (turn_sign < 0 and v_ego >= 5.5 and self.turn_yaw < math.radians(self.ROLLING_LEFT_YAW_END_DEG)):
+        # Rolling left turns (>= 12.3 mph) can cut a short sweeping diagonal
+        # across the intersection instead of rolling forward then making a crisp
+        # L-turn. Do not suppress very sharp committed/late requests below apex.
+        yaw_prog = _smoothstep(
+          math.radians(self.ROLLING_LEFT_YAW_START_DEG),
+          math.radians(self.ROLLING_LEFT_YAW_END_DEG),
+          self.turn_yaw,
+        )
+        dist_prog = _smoothstep(self.ROLLING_LEFT_DIST_START_M, self.ROLLING_LEFT_DIST_END_M, self.turn_dist)
+        progress = max(yaw_prog, dist_prog)
+        speed_scale = _clamp((v_ego - 5.5) / 1.5, 0.0, 1.0)
+        start_curv = self.ROLLING_LEFT_START_CURV_LOW - (
+          self.ROLLING_LEFT_START_CURV_LOW - self.ROLLING_LEFT_START_CURV_HIGH
+        ) * speed_scale
+        ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
+        return min(ceiling, apex_limit), progress
       if turn_sign > 0 and v_ego >= 1.5 and self.turn_yaw < math.radians(24.0):
-        # Rolling right turns can cut early across tight curb returns before the
-        # rear axle reaches the corner. Shape initial cut-in smoothly by speed/yaw.
         yaw_prog = _smoothstep(math.radians(6.0), math.radians(22.0), self.turn_yaw)
         dist_prog = _smoothstep(0.6, 3.6, self.turn_dist)
         progress = max(yaw_prog, dist_prog)
@@ -114,15 +159,13 @@ class LowSpeedTurnGeometry:
         ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
         return min(ceiling, apex_limit), progress
       return apex_limit, 1.0
-    yaw_progress = _smoothstep(math.radians(8.0), math.radians(20.0), self.turn_yaw)
+    yaw_progress = _smoothstep(math.radians(self.STOP_YAW_START_DEG), math.radians(self.STOP_YAW_END_DEG), self.turn_yaw)
     if turn_sign < 0:
-      # Left turns from a stop clear the stop bar (~0.4-2.8 m) before full lock
-      dist_progress = _smoothstep(0.4, 2.8, self.rollout_dist)
-      start_curv = 0.032
+      dist_progress = _smoothstep(self.STOP_LEFT_ROLLOUT_START_M, self.STOP_LEFT_ROLLOUT_END_M, self.rollout_dist)
+      start_curv = self.STOP_LEFT_START_CURV
     else:
-      # Right turns from a stop clear the curb return (~0.2-1.8 m) before full lock
-      dist_progress = _smoothstep(0.2, 1.8, self.rollout_dist)
-      start_curv = 0.040
+      dist_progress = _smoothstep(self.STOP_RIGHT_ROLLOUT_START_M, self.STOP_RIGHT_ROLLOUT_END_M, self.rollout_dist)
+      start_curv = self.STOP_RIGHT_START_CURV
     progress = max(dist_progress, yaw_progress)
     ceiling = start_curv + progress * max(0.0, apex_limit - start_curv)
     return min(ceiling, apex_limit), progress
@@ -143,7 +186,6 @@ class LowSpeedTurnGeometry:
     enabled: bool = True,
     model=None,
   ) -> float:
-    # This bound is valid for exactly this update, including all early returns.
     self.rolling_entry_limit = None
     if not all(math.isfinite(x) for x in (desired_curvature, v_ego, actual_curvature, steering_angle_deg, dt)) or dt <= 0.0:
       self.reset(0.0)
@@ -158,16 +200,12 @@ class LowSpeedTurnGeometry:
     one_blinker = bool(left_blinker) != bool(right_blinker)
     signal_sign = (-1 if left_blinker else 1) if one_blinker else 0
 
-    # Always advance/expire any prior stop state even while driving straight with no blinker,
-    # so a rolling turn down the road is never misclassified as a stop-bar launch.
     if self.from_stop and speed > self.ROLLING_COUNT_SPEED_MPS:
       self.rollout_dist += speed * dt
       if self.rollout_dist > 8.0:
         self.from_stop = False
 
     if steering_pressed:
-      # Preserve accumulated turn progress while the driver assists mid-corner so
-      # releasing the wheel never snaps curvature back to an entry start floor.
       if signal_sign != 0 or city_turn_path or self.active:
         if signal_sign != 0:
           self.turn_sign = signal_sign
@@ -182,7 +220,6 @@ class LowSpeedTurnGeometry:
         self.reset(raw)
       return raw
 
-    # Latch stop-bar origin only on a true stop while turn intent is present
     if (
       (signal_sign != 0 or city_turn_path)
       and speed <= self.STOP_ARM_SPEED_MPS
@@ -235,13 +272,10 @@ class LowSpeedTurnGeometry:
       self.turn_yaw = max(0.0, self.turn_yaw + self.turn_sign * actual_curvature * speed * dt)
 
     if city_turn_path or signal_sign != 0:
-      # Require forward travel and rotation past the entry curb/lane line before
-      # releasing to full model/hardware turn authority.
       distance_release = _smoothstep(2.8, max(4.5, 1.6 * self.wheelbase), self.turn_dist)
       yaw_release = _smoothstep(self.ENTRY_RELEASE_START_YAW, self.ENTRY_RELEASE_END_YAW, self.turn_yaw)
       self.entry_release = max(self.entry_release, min(distance_release, yaw_release))
 
-    # Do not shape or delay opposite/countersteering or straightening unwind.
     if raw * self.turn_sign <= 0.0:
       self.prev_curvature = raw
       return raw
@@ -256,11 +290,14 @@ class LowSpeedTurnGeometry:
     # Never collapse curvature below the current delivered steering angle on mid-turn takeover release.
     if prev_same_sign and actual_curvature * self.turn_sign > 0.0:
       ceiling = max(ceiling, min(self._max_apex_curvature(self.turn_sign, speed), abs(actual_curvature)))
+    # Preserve immediate full authority on mid-turn takeover releases already past entry (>0.030)
+    # or urgent tight left requests (>0.075).
+    if (not self.from_stop and self.turn_sign < 0
+        and (abs(actual_curvature) >= 0.030 or abs(raw) >= 0.075)):
+      ceiling = max(ceiling, self._max_apex_curvature(self.turn_sign, speed))
     mag = min(abs(raw), ceiling)
     mag += self.entry_release * (abs(raw) - mag)
 
-    # Active right-turn rear-wheel curb clearance guard during initial entry when
-    # model roadEdges are available and laterally confident.
     if (
       self.turn_sign > 0
       and model is not None
@@ -284,16 +321,14 @@ class LowSpeedTurnGeometry:
     geometry_clamped = mag < abs(raw) - 1e-6
     prev_mag = abs(self.prev_curvature) if prev_same_sign else 0.0
 
-    # Never let a geometry reduction yank an already-established steering angle backward.
     if prev_same_sign and mag < prev_mag:
       mag = max(mag, prev_mag - 0.20 * dt)
 
-    # Smooth initial rollout and any catch-up release after a geometry restriction.
     if self.turn_dist < 2.5 and not self._was_clamped:
       entry_rate = (0.55 + 0.30 * progress) if self.from_stop else 0.80
       mag = min(mag, prev_mag + entry_rate * dt)
     elif self._was_clamped or geometry_clamped:
-      mag = min(mag, prev_mag + 0.25 * dt)
+      mag = min(mag, prev_mag + self.RELEASE_RATE_PER_S * dt)
 
     self._was_clamped = geometry_clamped or (self._was_clamped and mag < abs(raw) - 1e-5)
 
@@ -306,7 +341,6 @@ class LowSpeedTurnGeometry:
     return shaped
 
   def rolling_entry_rate(self, v_ego: float, rate_in_end: float = 0.32) -> float | None:
-    """Return a yaw- and speed-weighted entry steering rate during rolling turn-in."""
     if not self.active or self.turn_sign == 0 or self.from_stop or not math.isfinite(v_ego) or v_ego < 5.2:
       return None
     yaw_prog = _smoothstep(math.radians(5.0), math.radians(22.0), self.turn_yaw)
@@ -319,7 +353,6 @@ class LowSpeedTurnGeometry:
     return r0 + prog * max(0.0, float(rate_in_end) - r0)
 
   def constrain_rolling_entry(self, request: float) -> float:
-    """Keep tracking and dip hold from undoing a same-cycle geometry reduction."""
     limit = self.rolling_entry_limit
     if limit is not None and limit * request > 0.0 and abs(request) > abs(limit):
       return limit

@@ -73,9 +73,17 @@ class LowSpeedPathFallback:
     turn_sign = -1.0 if left_blinker else 1.0
     k_inst = instant_curvature_from_model(model, v_ego)
 
+    raw_probs = getattr(model, "laneLineProbs", None)
+    probs = list(raw_probs) if raw_probs is not None else None
+    in_marked_lane = (
+      probs is not None and len(probs) >= 3
+      and all(math.isfinite(float(x)) for x in probs[1:3])
+      and min(float(probs[1]), float(probs[2])) >= 0.40
+    )
     speed_w = self._speed_weight(v_ego)
     triggered = False
-    if k_inst is not None and math.isfinite(k_inst) and speed_w > 0.0:
+    if (k_inst is not None and math.isfinite(k_inst) and speed_w > 0.0
+        and not (in_marked_lane and abs(base_curvature) < 0.025)):
       k_inst = _clip(k_inst, -0.35, 0.35)
       self.path_curvature = k_inst
       if (k_inst * turn_sign >= self.MIN_INST_CURV

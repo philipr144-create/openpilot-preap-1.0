@@ -24,6 +24,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.corner_assist import CornerAssist
 from openpilot.selfdrive.controls.lib.turn_propulsion import TurnPropulsionPlan
 from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnLongitudinal, scarab_target, scarab_capture_rise
+from openpilot.selfdrive.controls.lib.exp_autospeed import ExpAutospeed, lead_blocks_autospeed
 from openpilot.selfdrive.controls.lib.turn_context import city_turn_intent, navigation_request_valid, manual_turn_intent
 from openpilot.selfdrive.controls.lib.turn_context import route_reference_speed, maneuver_context
 from openpilot.selfdrive.controls.lib.cruise_refinement import CruiseRefinement, model_support_weight
@@ -70,6 +71,9 @@ PREAP_EXP_DISAGREEMENT_CAP = 0.25         # bounded recovery when signals disagr
 PREAP_EXP_COAST_ENTRY_RATE = 0.40         # m/s^3, gentle neutral -> coast entry
 PREAP_EXP_NEUTRAL_TARGET = 0.05            # suppress tiny +/- accel chatter
 PREAP_EXP_NEUTRAL_PREVIOUS = 0.12
+# ACTIVE CANDIDATE (approved for controlled road test): apply gated
+# op1.0-style Experimental autospeed; logs NAP_EXP_AUTOSPEED for diagnosis.
+EXP_AUTOSPEED_APPLY = True
 MAPPED_STOP_APPROACH_SPEED = 5.0 * CV.MPH_TO_MS
 # Optional map preparation reaches crawl speed near the sign; full-stop
 # authority remains with the existing model/MPC and route-stop state machine.
@@ -267,6 +271,7 @@ def map_curve_speed_cap(path=MAP_CONTEXT_SNAPSHOT, now=None, v_ego=None, consume
       # Same freshness, route match, confidence and distance gates as events.
       # Malformed spatial geometry cannot fall back to a coarser event cap.
       previous = -math.inf
+      spatial_pts = []
       for point in spatial[:96]:
         if not isinstance(point,dict):continue
         distance,k = point.get('distance'),point.get('curvature')
@@ -275,11 +280,25 @@ def map_curve_speed_cap(path=MAP_CONTEXT_SNAPSHOT, now=None, v_ego=None, consume
             or distance <= previous or not 0. <= distance <= 450. or abs(k)>.12):
           continue
         previous = distance
-        target = road_curve_speed(abs(k),spatial_comfort)
+        spatial_pts.append((distance, abs(k)))
+      # 3-point median/min filter suppresses single-vertex OSM kinks on straight roads
+      # while preserving real multi-point curves.
+      n_pts = len(spatial_pts)
+      for i, (distance, raw_k) in enumerate(spatial_pts):
+        if n_pts >= 3:
+          if i == 0:
+            k_eff = min(raw_k, spatial_pts[1][1])
+          elif i == n_pts - 1:
+            k_eff = min(raw_k, spatial_pts[i - 1][1])
+          else:
+            k_eff = sorted((spatial_pts[i - 1][1], raw_k, spatial_pts[i + 1][1]))[1]
+        else:
+          k_eff = raw_k
+        target = road_curve_speed(k_eff, spatial_comfort)
         if target is None or distance+5. <= traveled:continue
         if curve_sink is not None:
           curve_sink.append(dict(start=distance-traveled,end=distance+5.-traveled,
-                                 curvature=abs(k),target=max(6.7,target),spatial=True))
+                                 curvature=k_eff,target=max(6.7,target),spatial=True))
     for curve in curves[:12] if include_curves and not use_spatial else []:
       if not isinstance(curve, dict):
         continue
@@ -564,6 +583,9 @@ class LongitudinalPlanner:
     self.normal_model_stop = NormalModelStop(dt)
     self.turn_propulsion = TurnPropulsionPlan()
     self.scarab_city_turn_long = ScarabCityTurnLongitudinal()
+    # Faster post-curve/post-pause boost rebuild (all safety gates unchanged: lat<1.0, projLat<1.0, mAccel>=0, no lead/stop/dip).
+    self.exp_autospeed = ExpAutospeed(min_req=-0.15, max_drop=0.60, speed_ramp_lo=-1.2, speed_ramp_span=1.7, max_boost=0.50, mean_filter_div=5.0, offset_rise_div=10.0)
+    self._scarab_turn_cap = None
     from openpilot.selfdrive.controls.lib.turn_coordination import CoordinatedTurnPropulsion
     self.coordinated_turn_propulsion = CoordinatedTurnPropulsion()
     self.normal_propulsion = NormalPropulsion(dt)
@@ -586,7 +608,13 @@ class LongitudinalPlanner:
     self.nap_turn_propulsion_assist = False
     self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist") if self._is_preap else False
     self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade") if self._is_preap else False
-    self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits") if self._is_preap else False
+    if self._is_preap:
+      from opendbc.car.tesla.preap.lead_closing_assist import read_auto_speed_limit
+      self.nap_auto_speed_limit = read_auto_speed_limit()
+      self.nap_anticipatory_speed_limits = self.nap_auto_speed_limit and self._params.get_bool("NAPAnticipatorySpeedLimits")
+    else:
+      self.nap_auto_speed_limit = True
+      self.nap_anticipatory_speed_limits = False
     self.nap_city_turns = self._params.get_bool("NAPCityTurns") if self._is_preap else False
     if self._is_preap:
       from opendbc.car.tesla.preap.lead_closing_assist import LeadClosingAssist, read_lead_closing_assist
@@ -869,6 +897,8 @@ class LongitudinalPlanner:
       self.turn_propulsion.reset('MODE_CHANGED')
       self.coordinated_turn_propulsion.reset('MODE_CHANGED')
       self.scarab_city_turn_long.reset()
+      self.exp_autospeed.reset()
+      self._scarab_turn_cap = None
       self._exp_allow_throttle = None
       self._normal_allow_throttle = None
       self._held_curve_target = None
@@ -889,11 +919,12 @@ class LongitudinalPlanner:
       self.nap_turn_propulsion_assist = False
       self.nap_highway_exit_assist = self._params.get_bool("NAPHighwayExitAssist")
       self.nap_predictive_grade = self._params.get_bool("NAPPredictiveGrade")
-      self.nap_anticipatory_speed_limits = self._params.get_bool("NAPAnticipatorySpeedLimits")
       self.nap_city_turns = self._params.get_bool("NAPCityTurns")
       if self._is_preap:
-        from opendbc.car.tesla.preap.lead_closing_assist import read_lead_closing_assist
+        from opendbc.car.tesla.preap.lead_closing_assist import read_lead_closing_assist, read_auto_speed_limit
         self.lead_closing_assist_enabled = read_lead_closing_assist()
+        self.nap_auto_speed_limit = read_auto_speed_limit()
+      self.nap_anticipatory_speed_limits = self.nap_auto_speed_limit and self._params.get_bool("NAPAnticipatorySpeedLimits")
       self._cached_mapped_stop = mapped_stop_setting_enabled()
       self._cached_normal_model_stop = normal_model_stop_enabled()
 
@@ -948,7 +979,20 @@ class LongitudinalPlanner:
 
     accel_clip = [ACCEL_MIN, accel_max]
     steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['liveParameters'].angleOffsetDeg
-    accel_clip = limit_accel_in_turns(v_ego, steer_angle_without_offset, accel_clip, self.CP)
+    scarab_turn_cap = None
+    if scarab:
+      # Keep the exact same mid-curve a_x_allowed limit, but apply it post-MPC
+      # with +1.5 m/s^3 exit recovery so MPC does not emit artificial negative
+      # spikes when a_y crosses a_total_max or lag 0.65-1.25 s on curve exit.
+      _, raw_turn_upper = limit_accel_in_turns(v_ego, steer_angle_without_offset, [ACCEL_MIN, accel_max], self.CP)
+      if reset_state or self._scarab_turn_cap is None or raw_turn_upper <= self._scarab_turn_cap:
+        self._scarab_turn_cap = float(raw_turn_upper)
+      else:
+        self._scarab_turn_cap = min(float(raw_turn_upper), self._scarab_turn_cap + 0.25)
+      scarab_turn_cap = self._scarab_turn_cap
+    else:
+      self._scarab_turn_cap = None
+      accel_clip = limit_accel_in_turns(v_ego, steer_angle_without_offset, accel_clip, self.CP)
 
     _, _, _, _, throttle_prob = self.parse_model(sm['modelV2'])
     was_effective_permission = self.propulsion_allowed
@@ -1060,6 +1104,7 @@ class LongitudinalPlanner:
       if map_cap is not None:
         v_cruise = min(v_cruise, map_cap)
 
+    scarab_limit_cap = None
     if scarab:
       curve_binding = False
       road_speed_profile = None
@@ -1071,12 +1116,13 @@ class LongitudinalPlanner:
           consumed_stops=self.map_stop.consumed,
           anticipatory_speed_limit_enabled=True)
         if limit_cap is not None:
+          scarab_limit_cap = limit_cap
           curve_target = self.cruise_refinement.curve_target(
             limit_cap, driver_cruise_speed, v_ego,
             not sm['carState'].gasPressed)
           v_cruise = min(v_cruise, curve_target)
           map_diagnostic = {'reason': 'SCARAB_MPP_SPEED_LIMIT'}
-      self.scarab_city_turn_long.reset()
+      turn_decision = read_snapshot("/dev/shm/nap_navigation_decision.json")
     else:
       # Read one turn decision for both route/profile arbitration and the MPC.
       city_turn_cap = None
@@ -1185,7 +1231,7 @@ class LongitudinalPlanner:
     # The standard-mode corner governor is a restrictive envelope only. It
     # cannot create turn intent or supersede a tighter existing map/MPC cap.
     scarab_turn_accel_upper = None
-    if self._is_preap and not scarab:
+    if self._is_preap:
       cs, model = sm['carState'], sm['modelV2']
       turn_now = time.monotonic()
       turn_valid = (sm.all_checks(service_list=['carState', 'carControl', 'modelV2', 'controlsState'])
@@ -1193,6 +1239,8 @@ class LongitudinalPlanner:
                     and turn_decision.get('final_desire') ==
                       ('turnLeft' if cs.leftBlinker else 'turnRight')
                     and bool(sm['carControl'].latActive))
+      # Restrictive corner speed & combined-accel ceiling applies in both Normal
+      # and Experimental Mode (auto-switch enters Experimental below 35 mph).
       turn_speed_cap, scarab_turn_accel_upper = self.scarab_city_turn_long.update(
         enabled=self.nap_city_turns,
         experimental_mode=False,
@@ -1294,7 +1342,52 @@ class LongitudinalPlanner:
                                        and not self.output_should_stop and not map_should_stop)
         output_a_target = self._scarab_target(output_a_target_e2e, output_a_target_mpc, valid_action,
                                               self.propulsion_allowed, self.output_should_stop, force_slow_decel)
-        if valid_action and output_a_target_e2e < output_a_target_mpc and output_a_target == output_a_target_e2e:
+        model_v2 = sm['modelV2']
+        cs_exp = sm['carState']
+        pos_x, pos_t = model_v2.position.x, model_v2.position.t
+        vel_x, vel_t = model_v2.velocity.x, model_v2.velocity.t
+        yaw_z = model_v2.orientationRate.z
+        proj_vals = [abs(float(y)) * float(vv) for y, vv, tt in zip(yaw_z, vel_x, vel_t) if tt <= 3.0]
+        proj_lat = float('nan') if any(not math.isfinite(x) for x in proj_vals) else max(proj_vals, default=0.0)
+        blocking_lead, vision_prob = lead_blocks_autospeed(
+          bool(planning_has_lead),
+          sm['radarState'].leadOne,
+          sm['radarState'].leadTwo,
+          model_v2.leadsV3,
+          float(v_ego),
+          has_continuity_constraint=(lead_constraints is not None),
+        )
+        exp_boost = self.exp_autospeed.update(
+          model_accel=float(output_a_target_e2e),
+          mpc_accel=float(output_a_target_mpc),
+          v_ego=float(v_ego),
+          v_cruise=float(v_cruise),
+          personality=int(getattr(personality, 'raw', personality)),
+          forecast_valid=forecast.valid,
+          full_horizon=forecast.full_horizon,
+          planned_stop=forecast.planned_stop,
+          near_braking=forecast.near_braking,
+          endx=float(pos_x[-1]) if len(pos_x) else float('nan'),
+          pt=float(pos_t[-1]) if len(pos_t) else float('nan'),
+          v_traj=tuple(float(x) for x in vel_x),
+          has_lead=bool(blocking_lead),
+          vision_lead_prob=vision_prob,
+          should_stop=bool(self.output_should_stop or map_should_stop or force_slow_decel),
+          hard_brake_predicted=bool(getattr(model_v2.meta, 'hardBrakePredicted', False)),
+          signal_active=bool(cs_exp.leftBlinker or cs_exp.rightBlinker),
+          gas_pressed=bool(cs_exp.gasPressed),
+          brake_pressed=bool(cs_brake),
+          inputs_fresh=bool(valid_action and self.propulsion_allowed and not reset_state),
+          lat_accel_now=float(sm['controlsState'].curvature) * float(v_ego) * float(v_ego),
+          peak_proj_lat_accel=proj_lat,
+        )
+        if EXP_AUTOSPEED_APPLY and exp_boost.boost_applied > 0.0:
+          output_a_target = min(output_a_target_mpc, exp_boost.accel_out)
+        if self._frame % 20 == 0 and (exp_boost.boost_applied > 0.0 or exp_boost.reason == 'OP1_BOOST'):
+          cloudlog.info('NAP_EXP_AUTOSPEED apply=%d reason=%s boost=%.3f scale=%.2f offset=%.3f model=%.3f mpc=%.3f',
+                        EXP_AUTOSPEED_APPLY, exp_boost.reason, exp_boost.boost_applied,
+                        exp_boost.scale, exp_boost.offset, output_a_target_e2e, output_a_target_mpc)
+        if valid_action and output_a_target < output_a_target_mpc:
           self.mpc.source = LongitudinalPlanSource.e2e
       else:
         output_a_target = min(
@@ -1347,8 +1440,8 @@ class LongitudinalPlanner:
     if map_should_stop and not sm['carState'].gasPressed:
       output_a_target = min(output_a_target, -0.5 if v_ego > 1.0 else -1.0)
 
-    # Lead closing rate anticipatory regen assist (Feature 2)
-    if self._is_preap and getattr(self, 'lead_closing_assist', None) is not None:
+    # Lead closing rate anticipatory regen assist (Feature 2; Normal mode only, Scarab owns lead closing)
+    if self._is_preap and not scarab and getattr(self, 'lead_closing_assist', None) is not None:
       if not sm['carState'].gasPressed and not reset_state:
         now_s = sm.logMonoTime['radarState'] / 1e9 if sm.seen.get('radarState') else time.monotonic()
         closing_cap = self.lead_closing_assist.update(
@@ -1376,15 +1469,26 @@ class LongitudinalPlanner:
                  and not model_intent.braking_required)
       # Restrict only rising positive propulsion near steady cruise. Every
       # decrease/braking request and all lead/stop decisions bypass this cap.
-      output_a_target = scarab_capture_rise(output_a_target, self.output_a_target, self.dt, capture)
+      # Scarab 1.0 pass-through experiment: do not choke rising acceleration near steady cruise.
+      output_a_target = scarab_capture_rise(output_a_target, self.output_a_target, self.dt, False)
       self.handoff_reason = 'SCARAB_CAPTURE' if output_a_target < self.handoff_request else 'SCARAB_RESTRICTIVE'
       self.exp_long_state = 'SCARAB'
-      self.output_a_target = np.clip(output_a_target, accel_clip[0], min(accel_clip[1], accel_max))
+      if scarab_turn_accel_upper is not None:
+        accel_clip[1] = min(accel_clip[1], scarab_turn_accel_upper)
+        accel_clip[0] = min(accel_clip[0], accel_clip[1])
+      eff_upper = min(accel_clip[1], accel_max)
+      if scarab_turn_cap is not None:
+        eff_upper = min(eff_upper, scarab_turn_cap)
+      self.output_a_target = np.clip(output_a_target, min(accel_clip[0], eff_upper), eff_upper)
+      # Do not feed highway scarab_turn_cap back into prev_accel_clip[1] (avoids
+      # re-applying the +0.50 m/s^3 ratchet on the next frame).
       self.prev_accel_clip = list(accel_clip)
       if self._frame % 20 == 0:
-        cloudlog.info('NAP Scarab long model=%.3f mpc=%.3f selected=%.3f output=%.3f capture=%d throttle=%d lead=%d stop=%d',
+        cloudlog.info('NAP Scarab long model=%.3f mpc=%.3f selected=%.3f output=%.3f capture=%d throttle=%d lead=%d stop=%d turn_cap=%s turn_a=%s driver_vc=%.2f eff_vc=%.2f map_cap=%s limit_cap=%s',
                       output_a_target_e2e, output_a_target_mpc, self.handoff_request,
-                      self.output_a_target, capture, self.propulsion_allowed, planning_has_lead, self.output_should_stop)
+                      self.output_a_target, capture, self.propulsion_allowed, planning_has_lead, self.output_should_stop,
+                      self.scarab_city_turn_long.speed_cap, scarab_turn_accel_upper,
+                      driver_cruise_speed, v_cruise, map_cap, scarab_limit_cap)
       return
 
     # CornerAssist is the sole gate for NAP turn-related longitudinal
