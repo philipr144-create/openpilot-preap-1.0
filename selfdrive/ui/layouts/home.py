@@ -23,6 +23,7 @@ try:
     write_config as write_easy_trip_config,
     record_recent as record_easy_trip_recent,
     search_destinations as search_easy_trip_destinations,
+    validate_route_offline as validate_easy_trip_route,
   )
 except Exception:
   read_easy_trip_config = None
@@ -92,7 +93,9 @@ class HomeLayout(Widget):
     self._et_toggle_rect = rl.Rectangle(0, 0, 0, 0)
     self._et_mode_rect = rl.Rectangle(0, 0, 0, 0)
     self._et_voice_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_speed_rect = rl.Rectangle(0, 0, 0, 0)
     self._et_clear_rect = rl.Rectangle(0, 0, 0, 0)
+    self.route_error = False
     self._et_search_rect = rl.Rectangle(0, 0, 0, 0)
     self._route_items = []  # parallel list of destination dicts for tappable rows
 
@@ -110,7 +113,7 @@ class HomeLayout(Widget):
         return read_easy_trip_config()
       except Exception:
         pass
-    return {'enabled': False, 'voice_intent_enabled': False, 'mode': 'shadow', 'destination_text': '', 'recents': []}
+    return {'enabled': False, 'voice_intent_enabled': False, 'speed_assist_enabled': False, 'mode': 'shadow', 'destination_text': '', 'recents': []}
 
   def _poll_et_status(self):
     now = time.monotonic()
@@ -170,8 +173,26 @@ class HomeLayout(Widget):
       self.et_cfg = record_easy_trip_recent(name, label, lat, lon)
       self.search_active = False
       self.search_results = []
+      self.route_error = False
       mode_label = 'INTENT' if self.et_cfg.get('mode') == 'intent' else 'SHADOW'
-      self.route_message = f'Destination set: {name} ({mode_label} mode). Ready!'
+      self.route_message = f'Checking route to {name} ({mode_label})…'
+      # Background offline route verification so a bad address NEVER sits silently!
+      olat = olon = None
+      fdr = self.et_status.get('fused_dr') or self.et_status.get('gps') or {}
+      if isinstance(fdr, dict):
+        lv = fdr.get('lat') if 'lat' in fdr else fdr.get('latitude')
+        nv = fdr.get('lon') if 'lon' in fdr else fdr.get('longitude')
+        if isinstance(lv, (int, float)) and isinstance(nv, (int, float)):
+          olat, olon = float(lv), float(nv)
+      def _check():
+        try:
+          ok, msg, _ = validate_easy_trip_route(olat, olon, lat, lon, dest_key=name, label=label)
+          self.route_error = not ok
+          self.route_message = f'{name} · {msg}' if ok else f'PROBLEM ({name}): {msg}'
+        except Exception as exc:
+          self.route_error = True
+          self.route_message = f'PROBLEM ({name}): {str(exc)[:56]}'
+      threading.Thread(target=_check, name='nap-et-verify', daemon=True).start()
     except Exception as exc:
       self.route_message = f'Could not save destination: {str(exc)[:60]}'
 
@@ -209,12 +230,14 @@ class HomeLayout(Widget):
         self.search_results = hits
         self.search_source = src
         if hits:
-          src_lbl = 'Offline Missouri index' if src == 'offline' else ('Coordinates' if src == 'offline_coords' else 'Online search')
+          self.route_error = False
+          src_lbl = 'Saved preset' if src == 'preset' else ('Offline Missouri index' if src == 'offline' else ('Coordinates' if src == 'offline_coords' else 'Online search'))
           self.route_message = f'{src_lbl} · {len(hits)} match(es) — tap one below.'
         elif src == 'offline_no_internet':
           self.route_message = 'Not found offline and no internet connection for business lookup.'
         else:
-          self.route_message = f'No matches found for "{query[:32]}".'
+          self.route_error = True
+          self.route_message = f'No matches for "{query[:24]}" — try street, business, city, ZIP, or lat, lon.'
       except Exception as exc:
         self.route_message = f'Search error: {str(exc)[:60]}'
       finally:
@@ -334,11 +357,18 @@ class HomeLayout(Widget):
       elif rl.check_collision_point_rec(mouse_pos, self._et_voice_rect) and write_easy_trip_config is not None:
         new_v = not bool(self.et_cfg.get('voice_intent_enabled'))
         self.et_cfg = write_easy_trip_config({'voice_intent_enabled': new_v})
+        self.route_error = False
         self.route_message = 'Voice intent ON.' if new_v else 'Voice intent OFF.'
+      elif rl.check_collision_point_rec(mouse_pos, self._et_speed_rect) and write_easy_trip_config is not None:
+        new_s = not bool(self.et_cfg.get('speed_assist_enabled', False))
+        self.et_cfg = write_easy_trip_config({'speed_assist_enabled': new_s})
+        self.route_error = False
+        self.route_message = 'Speed Assist ON (personality-tuned).' if new_s else 'Speed Assist OFF (normal cruise).'
       elif rl.check_collision_point_rec(mouse_pos, self._et_clear_rect) and write_easy_trip_config is not None:
         self.et_cfg = write_easy_trip_config({'destination_text': '', 'destination_lat': None, 'destination_lon': None})
         self.search_active = False
         self.search_results = []
+        self.route_error = False
         self.route_message = 'Destination cleared.'
       elif rl.check_collision_point_rec(mouse_pos, self._et_search_rect) and not self.route_busy:
         self._open_search_keyboard()
@@ -423,23 +453,26 @@ class HomeLayout(Widget):
     x, y, w, h = self.content_rect.x, self.content_rect.y, self.content_rect.width, self.content_rect.height
     rl.draw_rectangle_rounded(self.content_rect, 0.03, 12, rl.Color(12, 22, 34, 245))
 
-    # Row 1: 4-button consolidated Easy Trip control strip (NO Park gate!)
-    gap = 18
-    bw = (w - 48 - gap * 3) / 4.0
+    # Row 1: 5-button consolidated Easy Trip control strip (all behind toggles, NO Park gate!)
+    gap = 12
+    bw = (w - 48 - gap * 4) / 5.0
     bh = 82
     by = y + 22
     self._et_toggle_rect = rl.Rectangle(x + 24, by, bw, bh)
     self._et_mode_rect = rl.Rectangle(x + 24 + (bw + gap), by, bw, bh)
     self._et_voice_rect = rl.Rectangle(x + 24 + (bw + gap) * 2, by, bw, bh)
-    self._et_clear_rect = rl.Rectangle(x + 24 + (bw + gap) * 3, by, bw, bh)
+    self._et_speed_rect = rl.Rectangle(x + 24 + (bw + gap) * 3, by, bw, bh)
+    self._et_clear_rect = rl.Rectangle(x + 24 + (bw + gap) * 4, by, bw, bh)
 
     et_on = bool(self.et_cfg.get('enabled'))
     is_intent = self.et_cfg.get('mode') == 'intent'
     v_on = bool(self.et_cfg.get('voice_intent_enabled'))
-    self._render_pill(self._et_toggle_rect, 'Easy Trip: ON' if et_on else 'Easy Trip: OFF', et_on, rl.Color(24, 168, 130, 255))
-    self._render_pill(self._et_mode_rect, 'Mode: INTENT' if is_intent else 'Mode: SHADOW', is_intent, rl.Color(217, 130, 32, 255))
+    s_on = bool(self.et_cfg.get('speed_assist_enabled', False))
+    self._render_pill(self._et_toggle_rect, 'Trip: ON' if et_on else 'Trip: OFF', et_on, rl.Color(24, 168, 130, 255))
+    self._render_pill(self._et_mode_rect, 'INTENT' if is_intent else 'SHADOW', is_intent, rl.Color(217, 130, 32, 255))
     self._render_pill(self._et_voice_rect, 'Voice: ON' if v_on else 'Voice: OFF', v_on, rl.Color(48, 130, 224, 255))
-    self._render_pill(self._et_clear_rect, 'Clear Dest', False, rl.Color(110, 52, 52, 255))
+    self._render_pill(self._et_speed_rect, 'Speed: ON' if s_on else 'Speed: OFF', s_on, rl.Color(120, 92, 220, 255))
+    self._render_pill(self._et_clear_rect, 'Clear', False, rl.Color(110, 52, 52, 255))
 
     # Row 2: Big 1-tap Search bar (streets, Missouri businesses, ZIP, or lat, lon)
     sy = by + bh + 20
@@ -484,9 +517,13 @@ class HomeLayout(Widget):
       if right_txt:
         gui_label(rl.Rectangle(row.x + row.width - 180, row.y + 10, 154, 40), right_txt, 26, rl.Color(85, 215, 245, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
 
-    # Bottom status line
-    note_rect = rl.Rectangle(x + 28, y + h - 68, w - 56, 56)
-    gui_label(note_rect, self.route_message or self._et_summary_line(), 26, rl.Color(195, 222, 238, 255))
+    # Bottom status line (bright warning tint when destination fails to snap/route!)
+    note_box = rl.Rectangle(x + 24, y + h - 72, w - 48, 60)
+    note_bg = rl.Color(125, 38, 32, 235) if self.route_error else (rl.Color(18, 68, 56, 225) if 'Verified:' in self.route_message else rl.Color(22, 34, 48, 220))
+    rl.draw_rectangle_rounded(note_box, 0.16, 8, note_bg)
+    note_col = rl.Color(255, 225, 215, 255) if self.route_error else rl.Color(205, 240, 230, 255)
+    gui_label(rl.Rectangle(note_box.x + 18, note_box.y, note_box.width - 36, note_box.height),
+              self.route_message or self._et_summary_line(), 26, note_col)
 
   def _render_left_column(self):
     rect = self.left_column_rect

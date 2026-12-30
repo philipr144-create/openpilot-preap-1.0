@@ -138,10 +138,14 @@ def _normalize_tokens(text: str) -> List[str]:
   # Strip trailing state/country noise.
   s = re.sub(r"\b(missouri|mo|usa|us)\b", " ", s)
   out = []
-  for tok in _TOKEN_RE.findall(s):
-    if len(tok) == 5 and tok.isdigit():
-      continue
-    out.append(_STREET_EXPAND.get(tok, tok))
+  PLACE_PREFIX_EXPAND = {"st": "saint", "ste": "sainte", "ft": "fort", "mt": "mount"}
+  toks = _TOKEN_RE.findall(s)
+  kept = [t for t in toks if not (len(t) == 5 and t.isdigit())]
+  for i, tok in enumerate(kept):
+    if i < len(kept) - 1 and tok in PLACE_PREFIX_EXPAND:
+      out.append(PLACE_PREFIX_EXPAND[tok])
+    else:
+      out.append(_STREET_EXPAND.get(tok, tok))
   return out
 
 

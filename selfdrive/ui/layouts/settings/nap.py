@@ -154,6 +154,15 @@ class NAPLayout(Widget):
       self._easy_trip_voice_toggle.action_item.set_enabled(True)
       self._all_items.append(self._easy_trip_voice_toggle)
 
+      self._easy_trip_speed_toggle = toggle_item(
+        "Easy Trip Speed Assist",
+        "Personality-tuned slowdowns, quick post-turn recovery, advisory stop coasting & brake alerts. OFF = normal cruise.",
+        initial_state=bool(et_cfg.get("speed_assist_enabled", False)),
+        callback=self._on_easy_trip_speed_assist,
+      )
+      self._easy_trip_speed_toggle.action_item.set_enabled(True)
+      self._all_items.append(self._easy_trip_speed_toggle)
+
       self._easy_trip_dest_keyboard = Keyboard(max_text_size=80)
       self._easy_trip_dest_btn = button_item(
         "Destination",
@@ -778,6 +787,10 @@ class NAPLayout(Widget):
     if write_easy_trip_config is not None:
       write_easy_trip_config({"voice_intent_enabled": bool(enabled)})
 
+  def _on_easy_trip_speed_assist(self, enabled):
+    if write_easy_trip_config is not None:
+      write_easy_trip_config({"speed_assist_enabled": bool(enabled)})
+
   def _get_easy_trip_dest_text(self) -> str:
     if read_easy_trip_config is None:
       return "Unavailable"
@@ -816,6 +829,8 @@ class NAPLayout(Widget):
     if read_easy_trip_config is not None and hasattr(self, "_easy_trip_toggle"):
       et_cfg = read_easy_trip_config()
       self._easy_trip_toggle.action_item.set_state(et_cfg["enabled"])
+      if hasattr(self, "_easy_trip_speed_toggle"):
+        self._easy_trip_speed_toggle.action_item.set_state(bool(et_cfg.get("speed_assist_enabled", False)))
       self._easy_trip_voice_toggle.action_item.set_state(et_cfg["voice_intent_enabled"])
       self._easy_trip_mode_buttons.action_item.set_selected_button(1 if et_cfg["mode"] == "intent" else 0)
     self._tesla_gps_toggle.action_item.set_state(tesla_gps_enabled())

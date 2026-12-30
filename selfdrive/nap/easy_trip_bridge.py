@@ -46,6 +46,7 @@ def default_config() -> Dict[str, Any]:
     "version": 1,
     "enabled": False,
     "voice_intent_enabled": False,
+    "speed_assist_enabled": False,
     "mode": "shadow",  # "shadow" | "intent"
     "destination_text": "",
     "destination_lat": None,
@@ -92,6 +93,7 @@ def read_config(path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
       return cfg
     cfg["enabled"] = bool(data.get("enabled", False))
     cfg["voice_intent_enabled"] = bool(data.get("voice_intent_enabled", False))
+    cfg["speed_assist_enabled"] = bool(data.get("speed_assist_enabled", False))
     mode = str(data.get("mode", "shadow")).strip().lower()
     cfg["mode"] = "intent" if mode == "intent" else "shadow"
     cfg["destination_text"] = str(data.get("destination_text", ""))[:120]
@@ -329,18 +331,54 @@ def search_destinations(
       "distance_km": round(_haversine_m(near_lat, near_lon, coords[0], coords[1]) / 1000.0, 1) if (near_lat is not None and near_lon is not None) else None,
       "source": "offline_coords",
     }], "offline_coords"
+  preset_hits = []
+  try:
+    ql = q.lower().replace("saint ", "st ").strip()
+    pdata = json.loads(Path("/data/nap_destination_presets.json").read_text(encoding="utf-8"))
+    for pr in (pdata.get("presets") or []):
+      pname = str(pr.get("name") or "").strip()
+      plabel = str(pr.get("label") or "").strip()
+      loc = pr.get("location")
+      if not (isinstance(loc, (list, tuple)) and len(loc) == 2):
+        continue
+      pl_low = f"{pname} {plabel}".lower().replace("saint ", "st ")
+      if ql in pl_low or pname.lower().replace("saint ", "st ") == ql:
+        plat, plon = float(loc[1]), float(loc[0])
+        dkm = round(_haversine_m(near_lat, near_lon, plat, plon) / 1000.0, 1) if (near_lat is not None and near_lon is not None) else None
+        preset_hits.append({
+          "name": pname,
+          "label": plabel,
+          "lat": plat,
+          "lon": plon,
+          "distance_km": dkm,
+          "tag": "PRESET",
+          "source": "preset",
+        })
+  except Exception:
+    pass
   try:
     from openpilot.selfdrive.nap.offline_router import geocode_offline
-    hits = geocode_offline(q, near_lat=near_lat, near_lon=near_lon, geocode_db=geocode_db, limit=limit)
+    hits = geocode_offline(q, near_lat=near_lat, near_lon=near_lon, geocode_db=geocode_db, limit=max(limit * 3, 12))
+    preset_hits.sort(key=lambda x: 0 if x["name"].lower().replace("saint ", "st ") == ql else 1)
+    out_hits = list(preset_hits)
     if hits:
-      return [{
-        "name": h["label"],
-        "label": h["display_name"],
-        "lat": h["lat"],
-        "lon": h["lon"],
-        "distance_km": round(h["distance_km"], 1) if (near_lat is not None and near_lon is not None) else None,
-        "source": "offline_poi" if h.get("is_poi") else "offline_street",
-      } for h in hits], "offline"
+      if near_lat is not None and near_lon is not None:
+        hits = sorted(hits, key=lambda h: (0 if h.get("is_poi") and q.lower() in str(h.get("label", "")).lower() else 1, float(h.get("distance_km") or 9999.0)))
+      for h in hits:
+        if len(out_hits) >= limit:
+          break
+        if any(abs(x["lat"] - h["lat"]) < 2e-4 and abs(x["lon"] - h["lon"]) < 2e-4 for x in out_hits):
+          continue
+        out_hits.append({
+          "name": h["label"],
+          "label": h["display_name"],
+          "lat": h["lat"],
+          "lon": h["lon"],
+          "distance_km": round(h["distance_km"], 1) if (near_lat is not None and near_lon is not None) else None,
+          "source": "offline_poi" if h.get("is_poi") else "offline_street",
+        })
+    if out_hits:
+      return out_hits[:limit], "preset" if (preset_hits and len(out_hits) == len(preset_hits)) else "offline"
   except Exception:
     pass
   if not allow_online:
@@ -874,6 +912,7 @@ class EasyTripBridge:
         "schema": "nap_easy_trip_v1",
         "enabled": False,
         "voice_intent_enabled": cfg["voice_intent_enabled"],
+        "speed_assist_enabled": bool(cfg.get("speed_assist_enabled", False)),
         "mode": cfg["mode"],
         "active": False,
         "blinker_request": 0,
@@ -1021,6 +1060,7 @@ class EasyTripBridge:
     out["schema"] = "nap_easy_trip_v1"
     out["voice_prompt"] = prompt
     out["voice_prompt_seq"] = self._voice_seq
+    out["speed_assist_enabled"] = bool(cfg.get("speed_assist_enabled", False))
     out["route_status"] = self._route_status
     out["route_error"] = self._route_error
     out["destination"] = {
@@ -1033,3 +1073,43 @@ class EasyTripBridge:
       out["speed_engine"] = self._speed_engine_info
     out["preflight"] = self.preflight
     return fused_dr, out
+
+
+def validate_route_offline(
+  origin_lat: Optional[float],
+  origin_lon: Optional[float],
+  dest_lat: float,
+  dest_lon: float,
+  *,
+  osm_db: Path = Path("/data/nap_maps/missouri.sqlite3"),
+  cache_path: Path = DEFAULT_ROUTE_CACHE_PATH,
+  dest_key: str = "",
+  label: str = "",
+) -> Tuple[bool, str, Optional[dict]]:
+  """Quickly verify a chosen destination snaps & routes offline; returns (ok, message, route_or_none)."""
+  if origin_lat is None or origin_lon is None:
+    return True, "Saved — waiting for GPS fix to verify route.", None
+  if _haversine_m(origin_lat, origin_lon, dest_lat, dest_lon) < 150.0:
+    return True, "Already near destination (< 0.1 mi).", None
+  try:
+    from openpilot.selfdrive.nap.offline_router import route_offline
+    route = route_offline(float(origin_lat), float(origin_lon), float(dest_lat), float(dest_lon), osm_db=osm_db, timeout_s=4.5)
+    dist_m = float(route.get("distance") or 0.0)
+    steps = (route.get("legs") or [{}])[0].get("steps") or []
+    if not steps or dist_m <= 0.0:
+      return False, "Address did not snap to a drivable road. Try a nearby street or preset.", None
+    if dest_key:
+      try:
+        _atomic_write_json(cache_path, {
+          "dest_key": dest_key,
+          "label": label or dest_key,
+          "dest_lat": float(dest_lat),
+          "dest_lon": float(dest_lon),
+          "fetched_at": time.time(),
+          "osrm_route": route,
+        })
+      except OSError:
+        pass
+    return True, f"Verified: {dist_m / 1609.34:.1f} mi · {len(steps)} steps (offline)", route
+  except Exception as exc:
+    return False, f"Cannot route to destination: {str(exc)[:56]}", None

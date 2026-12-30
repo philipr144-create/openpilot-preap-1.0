@@ -586,6 +586,8 @@ class LongitudinalPlanner:
     from openpilot.selfdrive.controls.lib.easy_trip_speed_engine import EasyTripSpeedEngine
     self.easy_trip_speed_engine = EasyTripSpeedEngine()
     self._speed_engine_out = None
+    self._se_cfg_checked = 0.0
+    self._se_enabled = False
     # Faster post-curve/post-pause boost rebuild (all safety gates unchanged: lat<1.0, projLat<1.0, mAccel>=0, no lead/stop/dip).
     self.exp_autospeed = ExpAutospeed(min_req=-0.15, max_drop=0.60, speed_ramp_lo=-1.2, speed_ramp_span=1.7, max_boost=0.50, mean_filter_div=5.0, offset_rise_div=10.0)
     self._scarab_turn_cap = None
@@ -1264,13 +1266,21 @@ class LongitudinalPlanner:
       _cs_se = sm['carState']
       _nav_se = read_snapshot(NAV_SNAPSHOT)
       _ct_acq = bool(isinstance(turn_decision, dict) and turn_decision.get('navigation_turn') and turn_speed_cap is not None)
+      _now_se = time.monotonic()
+      if _now_se - self._se_cfg_checked >= 0.5:
+        self._se_cfg_checked = _now_se
+        try:
+          _et_c = read_snapshot('/data/nap_easy_trip_config.json')
+          self._se_enabled = bool(isinstance(_et_c, dict) and _et_c.get('enabled') is True and _et_c.get('speed_assist_enabled') is True)
+        except Exception:
+          self._se_enabled = False
       self._speed_engine_out = self.easy_trip_speed_engine.update(
         nav=_nav_se,
         now=time.monotonic(),
         v_ego=float(v_ego),
         driver_cruise_mps=float(driver_cruise_speed),
         personality=personality,
-        active=bool(not reset_state and sm['carControl'].longActive),
+        active=bool(not reset_state and sm['carControl'].longActive and self._se_enabled),
         gas_pressed=bool(_cs_se.gasPressed),
         brake_pressed=bool(_cs_se.brakePressed or getattr(_cs_se, 'brake', 0.0) > 0.0),
         has_lead=bool(planning_has_lead),
