@@ -32,6 +32,35 @@ NAV_PROMPT_CLIPS = {
   'Signaling for the right turn ahead.': 'nap_nav_signal_right',
   'Signaling for the left turn ahead.': 'nap_nav_signal_left',
 }
+
+def resolve_nav_prompt_clip(prompt):
+  """Resolve exact or dynamic engine voice prompts to pre-rendered nap_nav_*.wav clips."""
+  if not prompt:
+    return None
+  hit = NAV_PROMPT_CLIPS.get(prompt)
+  if hit:
+    return hit
+  low = str(prompt).strip().lower()
+  if "arrived" in low:
+    return "nap_nav_arrived"
+  if "blind spot" in low or "mirror" in low:
+    return "nap_nav_blind_spot"
+  if "off route" in low:
+    return "nap_nav_off_route"
+  if "took over" in low or "override" in low:
+    return "nap_nav_override"
+  if "brake" in low or "slowing down" in low:
+    return "nap_nav_brake_alert"
+  if "move right" in low:
+    return "nap_nav_move_right"
+  if "exit" in low or "off ramp" in low or "fork" in low:
+    return "nap_nav_exit_ahead_left" if "left" in low else "nap_nav_exit_ahead_right"
+  if "left" in low and ("turn" in low or "signal" in low):
+    return "nap_nav_signal_left"
+  if "right" in low and ("turn" in low or "signal" in low):
+    return "nap_nav_signal_right"
+  return None
+
 NAV_MAP_SNAPSHOT = Path('/dev/shm/nap_map_context.json')
 CHIME_GAP = .45
 MIN_SPEECH_VOLUME = .30
@@ -97,10 +126,10 @@ class SpokenAudio:
             self.nav_voice_enabled = True
             seq = int(et.get('voice_prompt_seq') or 0)
             prompt = str(et.get('voice_prompt') or '')
-            if seq > self._nav_last_seq and prompt in NAV_PROMPT_CLIPS:
-              self._nav_last_seq = seq
-              clip_name = NAV_PROMPT_CLIPS[prompt]
-              if clip_name in self.nav_clips:
+            if seq > self._nav_last_seq:
+              clip_name = resolve_nav_prompt_clip(prompt)
+              if clip_name and clip_name in self.nav_clips:
+                self._nav_last_seq = seq
                 self._nav_pending_clip = clip_name
           else:
             self.nav_voice_enabled = False
