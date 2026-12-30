@@ -223,7 +223,7 @@ def navigation_source_valid(state, now):
           and isinstance(q,dict) and q.get('projection_valid') is True and q.get('path_ambiguous') is False
           and all(type(q.get(k)) in (int,float) and math.isfinite(q[k]) and 0<=q[k]<=limit
                   for k,limit in (('heading_error_deg',20.),('match_error_m',15.),('gps_accuracy_m',28.),('gps_age_s',1.5)))
-          and q['gps_accuracy_m']>0 and q['gps_age_s']+now-state['received_mono']<1.5)
+          and q['gps_accuracy_m']>0 and q['gps_age_s']+now-state['received_mono']<2.2)
 
 
 def navigation_turn_intent(cs, decision, model, now, require_pair=True, approach=False):

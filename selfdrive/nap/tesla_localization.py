@@ -15,6 +15,9 @@ SNAPSHOT=Path('/dev/shm/nap_tesla_localization.json')
 BOOT=Path('/proc/sys/kernel/random/boot_id')
 CALIBRATION={'position_delay_s':1.,'heading_delay_s':0.,'delay_budget_s':.75}
 MAX_BUDGET_M=25.
+_TESLA_HOLD_MAX_S=0.85
+_LAST_TESLA_FIX=None
+_LAST_TESLA_MONO=-1e9
 try:
  from openpilot.selfdrive.nap.motion_bridge import propagate
 except ImportError:
@@ -60,6 +63,7 @@ class Eligibility:
   return dict(result,selected_eligible=ok,selection_reason='tesla_ready'if ok else'position_jump'if jump else'confirming_distinct_fixes',distinct_fixes=self.count)
 
 def _select_fix(now, comma_fix, path=None):
+ global _LAST_TESLA_FIX, _LAST_TESLA_MONO
  """Return (fix, status). Toggle-off never opens the Tesla snapshot."""
  status={'configured_enabled':enabled(),'selected_source':(comma_fix or{}).get('source'),'reason':'tesla_toggle_off'}
  if not status['configured_enabled']:return comma_fix,status
@@ -68,13 +72,13 @@ def _select_fix(now, comma_fix, path=None):
   if len(raw)>8192:raise ValueError('oversize')
   s=json.loads(raw)
   if s.get('boot_id')!=BOOT.read_text().strip():raise ValueError('boot_mismatch')
-  if not finite(s.get('producer_mono'))or not 0<=now-s['producer_mono']<=.35:raise ValueError('snapshot_stale')
+  if not finite(s.get('producer_mono'))or not 0<=now-s['producer_mono']<=_TESLA_HOLD_MAX_S:raise ValueError('snapshot_stale')
   status['_motion']=s.get('vehicle_motion')
   status.update(reason=s.get('selection_reason','prediction_unavailable'),distinct_fixes=s.get('distinct_fixes',0),error_budget_m=s.get('error_budget_m'))
   status.update(startup_qualified=s.get('startup_qualified',False),health=s.get('health',{}),implementation=s.get('implementation'))
   if s.get('implementation')!='unified_tesla_v3' or s.get('startup_qualified')is not True or s.get('health_ok')is not True:return comma_fix,status
   if s.get('valid')is not True or s.get('selected_eligible')is not True:return comma_fix,status
-  if not finite(s.get('prediction_mono'))or not 0<=now-s['prediction_mono']<=.35:raise ValueError('prediction_stale')
+  if not finite(s.get('prediction_mono'))or not 0<=now-s['prediction_mono']<=_TESLA_HOLD_MAX_S:raise ValueError('prediction_stale')
   point=s['point']
   if not(isinstance(point,list)and len(point)==2 and all(finite(v)for v in point)and -180<=point[0]<=180 and -85<point[1]<85):raise ValueError('invalid_point')
   if not all(finite(s.get(k))for k in('error_budget_m','speed_mps','heading_deg','original_position_mono','original_heading_mono','gps_measurement_age_s')):raise ValueError('invalid_fields')
@@ -90,8 +94,13 @@ def _select_fix(now, comma_fix, path=None):
        'gps_position_mono':s['original_position_mono'],'gps_heading_mono':s['original_heading_mono'],
        'gps_measurement_age_s':s['gps_measurement_age_s'],'receiver_accuracy_m':s.get('receiver_accuracy_m'),
        'position_delay_s':CALIBRATION['position_delay_s'],'heading_delay_s':CALIBRATION['heading_delay_s']}
+  _LAST_TESLA_FIX=fix; _LAST_TESLA_MONO=now
   status.update(selected_source=fix['source'],reason='tesla_selected');return fix,status
  except (OSError,ValueError,KeyError,TypeError,OverflowError):
+  # Brief hysteresis so 2 Hz nap_mapd ticks don't ping-pong Tesla CAN <-> comma GPS on a single late snapshot.
+  if path is None and _LAST_TESLA_FIX is not None and 0<=now-_LAST_TESLA_MONO<=1.2:
+   status.update(selected_source=_LAST_TESLA_FIX['source'],reason='tesla_brief_hold')
+   return _LAST_TESLA_FIX,status
   status['reason']='tesla_snapshot_unavailable_or_invalid';return comma_fix,status
 
 def _write(snapshot):

@@ -493,9 +493,9 @@ def navigation_speed_cap(path=NAV_SNAPSHOT, now=None, v_ego=None, consumed_stops
         or quality.get('path_ambiguous') is not False
         or type(quality.get('heading_error_deg')) not in (int, float)
         or not 0 <= quality['heading_error_deg'] <= 20
-        or quality.get('gps_age_s', 99) + now-received > 1.5):
+        or quality.get('gps_age_s', 99) + now-received > 2.2):
       return None
-    for name, limit in (('match_error_m', 15), ('gps_accuracy_m', 20), ('gps_age_s', 1.5)):
+    for name, limit in (('match_error_m', 15), ('gps_accuracy_m', 28), ('gps_age_s', 1.5)):
       value = quality[name]
       if (type(value) not in (int, float) or not math.isfinite(value)
           or not 0 <= value <= limit or name == 'gps_accuracy_m' and value == 0):

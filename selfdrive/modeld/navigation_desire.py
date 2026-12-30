@@ -97,7 +97,7 @@ def read_navigation(path, now, ownership=None):
     if state.get('version') == 4:
       quality = state.get('position_quality', {})
       age = quality.get('gps_age_s')
-      if type(age) not in (int, float) or not 0 <= age + now-received <= 1.5:
+      if type(age) not in (int, float) or not 0 <= age + now-received <= 2.2:
         return None, 'Projected GPS position expired'
     maneuver = state['maneuver']
     distance = maneuver['distance_m']
@@ -117,6 +117,8 @@ class NavigationDesire:
     self.diagnostics_path = diagnostics_path
     self.signal_path = signal_path
     self.previous_signal = None
+    self._exit_lamp_mono = None
+    self._exit_lamp_key = None
     self.key = None
     self.confirmed = False
     self.blocked = False
@@ -473,13 +475,35 @@ class NavigationDesire:
         exit_model_frame = corridor_res.frame_id
         corridor_reason = corridor_res.reason
       self.decision['exit_corridor_reason'] = corridor_reason
+      exit_dir = 1 if side == 'left' else 2
+      if self._exit_lamp_key != key or steering_override or (signal is not None and signal != side) or not (indicator or signal == side):
+        self._exit_lamp_key = key
+        self._exit_lamp_mono = None
+      exit_raw_lamp = matching_signal(cs, exit_dir)
+      if exit_raw_lamp:
+        self._exit_lamp_mono = now
+      exit_sig_ack = False
+      if not exit_raw_lamp and indicator == exit_dir and self._exit_lamp_mono is not None and 0 <= now - self._exit_lamp_mono <= 1.0:
+        try:
+          with open(self.signal_status_path) as _es:
+            _eraw = _es.read(4097)
+          _est = json.loads(_eraw) if len(_eraw) <= 4096 else None
+          if (isinstance(_est, dict) and _est.get('active') is True
+              and _est.get('sent_recent') is True
+              and _est.get('physical_override') is False
+              and _est.get('direction') == exit_dir
+              and 0 <= now - float(_est.get('time', -1e9)) <= 0.45):
+            exit_sig_ack = True
+        except (OSError, ValueError, TypeError):
+          pass
+      exit_signal_ok = bool(exit_raw_lamp or exit_sig_ack)
       exit_sequence_used = True
       sequence = self.exit_sequence.update(
         route_id=state['route_id'], maneuver_id=maneuver_id,
-        direction=1 if side == 'left' else 2, now=now, distance_m=distance,
+        direction=exit_dir, now=now, distance_m=distance,
         route_fresh=reliable_position(state), inputs_valid=bool(inputs_valid),
         lateral_active=bool(cc.latActive), signal_announced=bool(indicator or signal == side),
-        vehicle_signal_matches=matching_signal(cs, 1 if side == 'left' else 2),
+        vehicle_signal_matches=exit_signal_ok,
         driver_override=steering_override, braking=driver_braking(cs),
         opposite_signal=signal is not None and signal != side,
         model_frame=exit_model_frame, evidence=exit_corridor)
