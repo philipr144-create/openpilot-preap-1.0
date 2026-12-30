@@ -29,8 +29,13 @@ SPEED_ENGINE_SNAPSHOT = "/dev/shm/nap_speed_engine.json"
 REF_EXIT_MPS = 15.65        # ~35 mph
 REF_FORK_MPS = 20.10        # ~45 mph
 REF_TURN_MPS = 7.00         # ~15.7 mph
+REF_SHARP_TURN_MPS = 3.60   # ~8.0 mph
+REF_ROUNDABOUT_MPS = 3.60   # ~8.0 mph
 REF_END_ROAD_MPS = 5.00     # ~11.2 mph
 REF_ARRIVE_MPS = 3.00       # ~6.7 mph
+
+# Extra acceleration boost for freeway on-ramps / merges (when no lead car).
+ON_RAMP_BOOST_MPS2 = {0: 0.55, 1: 0.35, 2: 0.15}
 STOP_COAST_MIN_MPS = 2.50   # ~5.6 mph gentle roll (never stops from map alone)
 
 REGEN_ALERT_DECEL_MPS2 = -2.0
@@ -78,9 +83,15 @@ def _maneuver_ref(maneuver: dict, highway_exit_enabled: bool, buf_scale: float) 
     if not highway_exit_enabled:
       return None, 0.0, ""
     return REF_FORK_MPS, 28.0 * buf_scale, "FORK"
-  if kind == "end of road" and mod in ("left", "right", "slight left", "slight right", "sharp left", "sharp right"):
+  if kind in ("roundabout", "rotary", "roundabout turn"):
+    return REF_ROUNDABOUT_MPS, 18.0 * buf_scale, "ROUNDABOUT"
+  if kind == "end of road" and mod in ("sharp left", "sharp right"):
+    return REF_SHARP_TURN_MPS, 18.0 * buf_scale, "SHARP_TURN"
+  if kind == "turn" and mod in ("sharp left", "sharp right"):
+    return REF_SHARP_TURN_MPS, 18.0 * buf_scale, "SHARP_TURN"
+  if kind == "end of road" and mod in ("left", "right", "slight left", "slight right"):
     return REF_END_ROAD_MPS, 20.0 * buf_scale, "END_ROAD"
-  if kind == "turn" and mod in ("left", "right", "slight left", "slight right", "sharp left", "sharp right"):
+  if kind == "turn" and mod in ("left", "right", "slight left", "slight right"):
     return REF_TURN_MPS, 20.0 * buf_scale, "TURN"
   return None, 0.0, ""
 
@@ -334,6 +345,25 @@ class EasyTripSpeedEngine:
     if best_state == "MANEUVER_HOLD":
       self._recover_cap_mps = None
       return _finish("MANEUVER_HOLD", None, None, True, False, None, best_target, best_reason)
+
+    # Freeway on-ramp / merge extra acceleration boost (clear road only; yields to lead cars).
+    m_kind = str(maneuver.get("type") or "").strip().lower()
+    if (
+      m_kind in ("on ramp", "merge")
+      and _finite(m_dist)
+      and -30.0 <= float(m_dist) <= 250.0
+      and not has_lead
+      and v_ego < driver_cruise_mps - 1.0
+    ):
+      _p_raw = getattr(personality, "raw", personality)
+      try:
+        _p_idx = int(_p_raw)
+      except (TypeError, ValueError):
+        _p_idx = 1
+      boost = min(2.2, prof["a_recover"] + ON_RAMP_BOOST_MPS2.get(_p_idx, 0.35))
+      self._recover_cap_mps = None
+      self._last_cap_mps = None
+      return _finish("ON_RAMP_BOOST", None, boost, False, False, None, driver_cruise_mps, "ON_RAMP_ACCEL_BOOST")
 
     # Cleared maneuver -> quick personality-tuned recovery back to driver_cruise_mps!
     if self._recover_cap_mps is not None:

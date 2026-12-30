@@ -218,7 +218,7 @@ class NavigationDesire:
       return False
     if self.city_bridge.accepted() and state['route_id']==self.city_bridge.key[0]:
       return True
-    return ((kind in ('fork', 'off ramp') and 10 <= distance <= 300)
+    return ((kind in ('fork', 'off ramp', 'on ramp', 'merge') and 0 <= distance <= 300)
             or (kind in ('turn', 'end of road') and -8 <= distance <= TURN_CONFIRM_DISTANCE)
             or self.started is not None)
 
@@ -504,11 +504,34 @@ class NavigationDesire:
         route_fresh=reliable_position(state), inputs_valid=bool(inputs_valid),
         lateral_active=bool(cc.latActive), signal_announced=bool(indicator or signal == side),
         vehicle_signal_matches=exit_signal_ok,
-        driver_override=steering_override, braking=driver_braking(cs),
+        driver_override=steering_override, braking=False,
         opposite_signal=signal is not None and signal != side,
         model_frame=exit_model_frame, evidence=exit_corridor)
       self.decision['exit_sequence'] = sequence.diagnostic()
       return result(sequence.desire, sequence.reason, indicator)
+    if classify_route_maneuver(maneuver) == 'on_ramp':
+      # Signal-only assist for freeway entrances/merges (NO auto lane changes).
+      # Driver can check mirror / bump wheel or tap stalk to merge.
+      if not 0 <= distance <= 250:
+        self.confirmed = False
+        self.started = None
+        return result('none', 'On-ramp/merge outside 0–250 m window')
+      self.confirmed = True
+      if signal is not None and signal != side:
+        if self.indicator_request != 'none':
+          self.signal_cancelled_key = key
+        self.started = None
+        return result('none', 'Opposite physical blinker cancelled on-ramp signal')
+      ramp_window = min(EXIT_SIGNAL_DISTANCE_MAX, max(EXIT_SIGNAL_DISTANCE_MIN, speed * EXIT_SIGNAL_SECONDS))
+      indicator = 1 if side == 'left' else 2
+      if (distance > ramp_window or signal is not None or not cc.latActive
+          or not reliable_position(state) or self.signal_cancelled_key == key):
+        indicator = 0
+      elif self.started is None:
+        self.started = now
+      return result('none', 'On-ramp/merge signal only — driver confirms lane change', indicator)
+    if classify_route_maneuver(maneuver) == 'roundabout':
+      return result('none', 'Roundabout speed assist active (~8 mph)')
     return result('none', 'Maneuver type is display-only: ' + kind)
 
   def _publish_signal(self, direction, maneuver_id, desire, reason, now):

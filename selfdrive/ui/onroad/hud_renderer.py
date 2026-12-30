@@ -515,6 +515,7 @@ class HudRenderer(Widget):
         'TURN_ACTIVE': ('TURN ACTIVE', rl.Color(65, 255, 165, 255)),
         'TURN_AUTHORIZED': ('TURN READY', rl.Color(115, 250, 195, 255)),
         'EXIT_CORRIDOR': ('EXIT CORRIDOR', rl.Color(95, 235, 255, 255)),
+        'ON_RAMP_MERGE': ('RAMP SIGNAL', rl.Color(95, 235, 255, 255)),
         'BLINKING_WAIT_LAMP': ('BLINKING...', rl.Color(255, 215, 95, 255)),
         'DRIVER_OVERRIDE': ('OVERRIDE', rl.Color(255, 165, 85, 255)),
         'WAITING_PARAM': ('PARAM OFF', rl.Color(255, 120, 95, 255)),
@@ -1211,6 +1212,7 @@ class HudRenderer(Widget):
       'STOP COAST' if se_state == 'STOP_COAST' else
       'DECEL' if se_state == 'PREPARE_DECEL' else
       'HOLD TURN' if se_state == 'MANEUVER_HOLD' else
+      'RAMP BOOST' if se_state == 'ON_RAMP_BOOST' else
       'RECOVERING' if se_state == 'RECOVER_ACCEL' else ''
     )
     nav_split_x = left_x + left_w * 0.68

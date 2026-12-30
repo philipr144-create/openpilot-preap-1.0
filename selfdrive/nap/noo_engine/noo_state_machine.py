@@ -440,15 +440,16 @@ class NoOStateMachine:
 
     # 7. Driver override gate (steering press, brake, or opposite stalk immediately wins)
     expected_dir = 0
-    if step is not None and step.maneuver_type in ("off ramp", "fork", "turn", "end of road"):
+    if step is not None and step.maneuver_type in ("off ramp", "fork", "on ramp", "merge", "turn", "end of road"):
       expected_dir = 1 if "left" in step.modifier else (2 if "right" in step.modifier else 0)
     intended_dir = self.active_lc_dir or expected_dir
     opposite_stalk = physical_stalk_direction in (1, 2) and intended_dir in (1, 2) and physical_stalk_direction != intended_dir
 
-    if driver_steering_override or driver_braking or opposite_stalk:
+    # Longitudinal takeover (brake/gas) is separated from lateral steering & blinker.
+    # Only steering override or opposite physical stalk cancels the maneuver.
+    if driver_steering_override or opposite_stalk:
       override_reason = (
         "opposite_stalk_cancel" if opposite_stalk
-        else "driver_brake_override" if driver_braking
         else "driver_steering_override"
       )
       if self.active_lc_dir and self.active_lc_step_id:

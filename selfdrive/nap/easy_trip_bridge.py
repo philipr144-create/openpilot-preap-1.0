@@ -572,7 +572,7 @@ class EasyTripBridge:
     raw_dist = status.get("distance_m")
     dist = float(raw_dist) if isinstance(raw_dist, (int, float)) and math.isfinite(raw_dist) else 999.0
     raw_mod = str(status.get("step_modifier") or "").strip().lower()
-    norm_mod = "left" if raw_mod == "sharp left" else ("right" if raw_mod == "sharp right" else raw_mod)
+    norm_mod = raw_mod  # Preserve sharp left/sharp right for 8 mph turn recognition
     primary_text = str(status.get("hud_banner") or f"{step_type.title()} {norm_mod}".strip())[:64]
     # Use brief DR bridge for gps_age_s when actively fused (strictly fails if GNSS dead >2.5 s).
     raw_gps_age = float(fdr.get("time_since_gnss_s") or 0.0)
@@ -858,6 +858,8 @@ class EasyTripBridge:
       state, reason = "DRIVER_OVERRIDE", "Driver override cancelled step"
     elif exit_seq.get("phase") in ("ENTER", "COMMIT") and exit_on:
       state, reason = "EXIT_CORRIDOR", "Right exit corridor active"
+    elif status.get("step_type") in ("on ramp", "merge") and dec_fresh and dec.get("synthetic_indicator_request") in ("left", "right"):
+      state, reason = "ON_RAMP_MERGE", "On-ramp blinker + boost (no auto shift)"
     elif nt_req.get("direction") in (1, 2) and nt_life.get("phase") in ("TURN", "EXIT") and lamp_verified:
       state, reason = "TURN_ACTIVE", f"Nav {('left' if nt_req['direction'] == 1 else 'right')} turn active"
     elif nt_req.get("direction") in (1, 2) and lamp_verified and can_city_turn:

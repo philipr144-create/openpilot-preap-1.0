@@ -9,13 +9,17 @@ def classify_route_maneuver(maneuver):
   kind = maneuver.get('type')
   if kind in ('off ramp', 'fork'):
     return 'highway_exit' if kind == 'off ramp' else 'road_fork'
+  if kind in ('on ramp', 'merge'):
+    return 'on_ramp'
+  if kind in ('roundabout', 'rotary', 'roundabout turn'):
+    return 'roundabout'
   if kind in ('turn', 'end of road'):
     return 'city_turn'
   if kind == 'arrive':
     return 'arrival'
   if kind in ('lane change', 'laneChangeLeft', 'laneChangeRight'):
     return 'lane_change'
-  return 'route_following' if kind in ('depart', 'continue', 'new name', 'merge') else 'unknown'
+  return 'route_following' if kind in ('depart', 'continue', 'new name') else 'unknown'
 
 
 def route_reference_speed(maneuver, highway_exit_enabled=False):
@@ -29,8 +33,15 @@ def route_reference_speed(maneuver, highway_exit_enabled=False):
     if modifier in ('slight right', 'slight left'):
       return 20.1  # ~45 mph
     return 15.65  # ~35 mph
-  if kind != 'city_turn' or maneuver.get('modifier') not in ('left', 'right', 'slight left', 'slight right'):
+  if kind == 'on_ramp':
     return None
+  if kind == 'roundabout':
+    return 3.6  # ~8 mph default roundabout speed
+  mod = maneuver.get('modifier')
+  if kind != 'city_turn' or mod not in ('left', 'right', 'slight left', 'slight right', 'sharp left', 'sharp right'):
+    return None
+  if mod in ('sharp left', 'sharp right'):
+    return 3.6  # ~8 mph default sharp turn speed
   return 5.0 if maneuver['type'] == 'end of road' else 7.0
 
 

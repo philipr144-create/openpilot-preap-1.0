@@ -154,7 +154,8 @@ class ExitSequence:
       return self._decision('ANNOUNCE', 'Announce first; wait for actual matching vehicle blinker', now)
     if self.signal_since is None:
       self.signal_since = now
-    if driver_override is True or braking is True:
+    # Longitudinal braking is decoupled from lateral exit steering ownership.
+    if driver_override is True:
       self._clear_evidence()
       # An ordinary pre-entry handover can requalify. After entering, loss of
       # authority cannot silently reapply a cached highway exit preference.

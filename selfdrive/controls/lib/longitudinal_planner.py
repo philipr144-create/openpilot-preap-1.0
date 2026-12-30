@@ -1288,13 +1288,18 @@ class LongitudinalPlanner:
         gas_pressed=bool(_cs_se.gasPressed),
         brake_pressed=bool(_cs_se.brakePressed or getattr(_cs_se, 'brake', 0.0) > 0.0),
         has_lead=bool(planning_has_lead),
-        highway_exit_enabled=bool(getattr(self, '_cached_highway_exit', True)),
+        highway_exit_enabled=bool(getattr(self, 'nap_highway_exit_assist', False)),
         mapped_stop_enabled=bool(self.nap_map_driving_assist and getattr(self, '_cached_mapped_stop', mapped_stop_setting_enabled())),
         consumed_stops=self.map_stop.consumed,
         city_turn_acquired=_ct_acq,
       )
       if self._speed_engine_out.cap_mps is not None:
         v_cruise = min(v_cruise, self._speed_engine_out.cap_mps)
+      if (self._speed_engine_out.state == 'ON_RAMP_BOOST'
+          and self._speed_engine_out.accel_upper is not None
+          and not planning_has_lead
+          and scarab_turn_accel_upper is None):
+        accel_clip[1] = max(accel_clip[1], min(2.2, float(self._speed_engine_out.accel_upper)))
 
     self.road_curve_profile = road_speed_profile
     self.road_curve_diagnostic = map_diagnostic
