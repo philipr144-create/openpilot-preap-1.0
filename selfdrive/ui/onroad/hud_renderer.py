@@ -1186,6 +1186,16 @@ class HudRenderer(Widget):
     et_live = self._et_ctx.get('easy_trip') if isinstance(self._et_ctx.get('easy_trip'), dict) else {}
     dist_m = (et_live.get('destination') or {}).get('distance_m') if isinstance(et_live.get('destination'), dict) else None
     r_stat = str(et_live.get('route_status') or '').replace('_', ' ')
+    se_live = et_live.get('speed_engine') if isinstance(et_live.get('speed_engine'), dict) else {}
+    se_state = str(se_live.get('state') or '')
+    se_tag = (
+      'BRAKE READY' if se_live.get('driver_brake_alert') else
+      'DRIVER LONG' if se_state == 'DRIVER_YIELD' else
+      'STOP COAST' if se_state == 'STOP_COAST' else
+      'DECEL' if se_state == 'PREPARE_DECEL' else
+      'HOLD TURN' if se_state == 'MANEUVER_HOLD' else
+      'RECOVERING' if se_state == 'RECOVER_ACCEL' else ''
+    )
     nav_split_x = left_x + left_w * 0.68
 
     if self._nav_view is not None:
@@ -1194,13 +1204,13 @@ class HudRenderer(Widget):
       head_txt = f"{dir_txt}   {away[:14]}"
       head_col = rl.Color(255, 190, 80, 255) if direction == 'NAV PAUSED' else COLORS.BTN_ACTIVE
       sub1 = n_title[:46]
-      sub2 = n_detail[:56]
+      sub2 = (f"{se_tag} · {n_detail}" if se_tag else n_detail)[:56]
     elif et_on:
       head_txt = f"EASY TRIP · {et_mode}"
       head_col = rl.Color(115, 250, 195, 255) if et_mode == 'INTENT' else rl.Color(135, 220, 255, 255)
       dist_txt = f" · {dist_m / 1609.34:.1f} mi" if isinstance(dist_m, (int, float)) and dist_m > 0 else ""
       sub1 = f"{dest or 'No destination selected'}{dist_txt}"
-      sub2 = f"Route: {r_stat or 'ready'}" + (f"  ·  {self._nav_map}" if self._nav_map else "")
+      sub2 = (f"{se_tag}  ·  " if se_tag else "") + f"Route: {r_stat or 'ready'}" + (f"  ·  {self._nav_map}" if self._nav_map else "")
     else:
       head_txt = "NAVIGATION & EASY TRIP"
       head_col = rl.Color(175, 190, 206, 255)

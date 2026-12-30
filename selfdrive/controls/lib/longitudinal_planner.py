@@ -583,6 +583,9 @@ class LongitudinalPlanner:
     self.normal_model_stop = NormalModelStop(dt)
     self.turn_propulsion = TurnPropulsionPlan()
     self.scarab_city_turn_long = ScarabCityTurnLongitudinal()
+    from openpilot.selfdrive.controls.lib.easy_trip_speed_engine import EasyTripSpeedEngine
+    self.easy_trip_speed_engine = EasyTripSpeedEngine()
+    self._speed_engine_out = None
     # Faster post-curve/post-pause boost rebuild (all safety gates unchanged: lat<1.0, projLat<1.0, mAccel>=0, no lead/stop/dip).
     self.exp_autospeed = ExpAutospeed(min_req=-0.15, max_drop=0.60, speed_ramp_lo=-1.2, speed_ramp_span=1.7, max_boost=0.50, mean_filter_div=5.0, offset_rise_div=10.0)
     self._scarab_turn_cap = None
@@ -1235,7 +1238,7 @@ class LongitudinalPlanner:
       cs, model = sm['carState'], sm['modelV2']
       turn_now = time.monotonic()
       turn_valid = (sm.all_checks(service_list=['carState', 'carControl', 'modelV2', 'controlsState'])
-                    and manual_turn_intent(cs, turn_decision, model, turn_now)
+                    and city_turn_intent(cs, turn_decision, model, turn_now)
                     and turn_decision.get('final_desire') ==
                       ('turnLeft' if cs.leftBlinker else 'turnRight')
                     and bool(sm['carControl'].latActive))
@@ -1255,6 +1258,29 @@ class LongitudinalPlanner:
       if scarab_turn_accel_upper is not None:
         accel_clip[1] = min(accel_clip[1], scarab_turn_accel_upper)
         accel_clip[0] = min(accel_clip[0], accel_clip[1])
+
+    self._speed_engine_out = None
+    if self._is_preap:
+      _cs_se = sm['carState']
+      _nav_se = read_snapshot(NAV_SNAPSHOT)
+      _ct_acq = bool(isinstance(turn_decision, dict) and turn_decision.get('navigation_turn') and turn_speed_cap is not None)
+      self._speed_engine_out = self.easy_trip_speed_engine.update(
+        nav=_nav_se,
+        now=time.monotonic(),
+        v_ego=float(v_ego),
+        driver_cruise_mps=float(driver_cruise_speed),
+        personality=personality,
+        active=bool(not reset_state and sm['carControl'].longActive),
+        gas_pressed=bool(_cs_se.gasPressed),
+        brake_pressed=bool(_cs_se.brakePressed or getattr(_cs_se, 'brake', 0.0) > 0.0),
+        has_lead=bool(planning_has_lead),
+        highway_exit_enabled=bool(getattr(self, '_cached_highway_exit', True)),
+        mapped_stop_enabled=bool(self.nap_map_driving_assist and getattr(self, '_cached_mapped_stop', mapped_stop_setting_enabled())),
+        consumed_stops=self.map_stop.consumed,
+        city_turn_acquired=_ct_acq,
+      )
+      if self._speed_engine_out.cap_mps is not None:
+        v_cruise = min(v_cruise, self._speed_engine_out.cap_mps)
 
     self.road_curve_profile = road_speed_profile
     self.road_curve_diagnostic = map_diagnostic
@@ -1381,7 +1407,8 @@ class LongitudinalPlanner:
           lat_accel_now=float(sm['controlsState'].curvature) * float(v_ego) * float(v_ego),
           peak_proj_lat_accel=proj_lat,
         )
-        if EXP_AUTOSPEED_APPLY and exp_boost.boost_applied > 0.0:
+        _se_sup = bool(self._speed_engine_out is not None and self._speed_engine_out.suppress_autospeed)
+        if EXP_AUTOSPEED_APPLY and exp_boost.boost_applied > 0.0 and not _se_sup:
           output_a_target = min(output_a_target_mpc, exp_boost.accel_out)
         if self._frame % 20 == 0 and (exp_boost.boost_applied > 0.0 or exp_boost.reason == 'OP1_BOOST'):
           cloudlog.info('NAP_EXP_AUTOSPEED apply=%d reason=%s boost=%.3f scale=%.2f offset=%.3f model=%.3f mpc=%.3f',

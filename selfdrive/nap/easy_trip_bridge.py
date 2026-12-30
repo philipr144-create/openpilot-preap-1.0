@@ -445,6 +445,8 @@ class EasyTripBridge:
     self._last_reroute_mono: float = -1e9
     self._last_moving_hdg_err: float = 0.0
     self._last_route_ambig: bool = True
+    self._last_se_voice_seq: int = 0
+    self._speed_engine_info: Optional[dict] = None
     self._owns_nav_snapshot: bool = False
     self._route_lock = threading.Lock()
     self._fetching_route: bool = False
@@ -965,7 +967,30 @@ class EasyTripBridge:
 
     # Hold each non-empty voice prompt for 2.5 s so SpokenAudio's polling never misses a 1-tick cue.
     # SpokenAudio deduplicates strictly by `voice_prompt_seq`, so holding never repeats speech!
-    prompt = str(status.get("voice_prompt") or "")
+    # Pull regen brake alerts & live state from EasyTripSpeedEngine (zero extra msgq readers).
+    self._speed_engine_info = None
+    _se_prompt = ""
+    try:
+      with open("/dev/shm/nap_speed_engine.json", encoding="utf-8") as _sef:
+        _sed = json.loads(_sef.read(2048))
+      if isinstance(_sed, dict) and 0.0 <= (now_mono - float(_sed.get("time", -1e9))) <= 1.5:
+        self._speed_engine_info = {
+          "state": _sed.get("state"),
+          "driver_brake_alert": bool(_sed.get("driver_brake_alert")),
+          "required_decel_mps2": _sed.get("required_decel_mps2"),
+          "target_mps": _sed.get("target_mps"),
+          "personality": _sed.get("personality"),
+          "reason": _sed.get("reason"),
+        }
+        _seq = int(_sed.get("voice_seq") or 0)
+        _vp = str(_sed.get("voice_prompt") or "")
+        if _vp and _seq > self._last_se_voice_seq:
+          self._last_se_voice_seq = _seq
+          _se_prompt = _vp
+    except (OSError, ValueError, TypeError):
+      pass
+
+    prompt = _se_prompt or str(status.get("voice_prompt") or "")
     if prompt and cfg["voice_intent_enabled"]:
       if prompt != self._last_voice_prompt or now_mono >= self._voice_hold_until:
         self._voice_seq += 1
@@ -1004,5 +1029,7 @@ class EasyTripBridge:
       "lon": dest_lon,
       "distance_m": dest_distance_m,
     }
+    if self._speed_engine_info is not None:
+      out["speed_engine"] = self._speed_engine_info
     out["preflight"] = self.preflight
     return fused_dr, out
