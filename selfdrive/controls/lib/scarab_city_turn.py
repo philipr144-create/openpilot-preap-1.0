@@ -438,7 +438,7 @@ class ScarabCityTurnLongitudinal:
   def update(self, *, enabled: bool, experimental_mode: bool, active_long: bool,
              model, v_ego: float, driver_cruise: float, left_blinker: bool,
              right_blinker: bool, actual_curvature: float, gas_pressed: bool,
-             brake_pressed: bool, now: float, turn_authorized=False):
+             brake_pressed: bool, now: float, turn_authorized=False, signal_direction=None):
     if (not enabled or experimental_mode or not active_long or gas_pressed or brake_pressed
         or not turn_authorized or not all(_finite(x) for x in (v_ego, driver_cruise, now, actual_curvature))
         or driver_cruise < 0.0 or v_ego < 0.0):
@@ -446,10 +446,17 @@ class ScarabCityTurnLongitudinal:
       self.reason = 'EXP_MODE_DEFER' if experimental_mode else 'INACTIVE'
       return None, None
     one_blinker = bool(left_blinker) != bool(right_blinker)
-    if not one_blinker or v_ego > MAX_CONTINUE_SPEED_MPS:
+    if signal_direction in (1, 2):
+      # Verified synthetic navigation turn already passed flash-gap lamp proof upstream.
+      sign = -1 if signal_direction == 1 else 1
+      if (signal_direction == 1 and right_blinker) or (signal_direction == 2 and left_blinker) or v_ego > MAX_CONTINUE_SPEED_MPS:
+        self.reset()
+        return None, None
+    elif not one_blinker or v_ego > MAX_CONTINUE_SPEED_MPS:
       self.reset()
       return None, None
-    sign = -1 if left_blinker else 1
+    else:
+      sign = -1 if left_blinker else 1
     raw = getattr(getattr(model, 'action', None), 'desiredCurvature', None)
     if not _finite(raw) or sign * raw < -0.003:
       self.reset()

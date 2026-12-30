@@ -186,7 +186,7 @@ def navigation_request_valid(request, now, allow_release=False):
 
 # Observed factory flash gaps are about .5 s. This bound only bridges those
 # gaps for an already observed synthetic signal with a continuously fresh ack.
-NAV_SIGNAL_DARK_MAX_S = 1.0
+NAV_SIGNAL_DARK_MAX_S = 0.85
 NAV_SIGNAL_ACK_MAX_S = .40
 
 

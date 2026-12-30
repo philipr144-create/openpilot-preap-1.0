@@ -797,6 +797,94 @@ class EasyTripBridge:
     except Exception:
       pass
 
+
+  def _build_assistant_authority(self, now_mono: float, cfg: Dict[str, Any], status: Dict[str, Any]) -> Dict[str, Any]:
+    """Single truthful view of Easy Trip -> modeld -> 0x45 blinker -> controlsd -> long authority."""
+    enabled = bool(cfg.get("enabled"))
+    intent_mode = cfg.get("mode") == "intent"
+    nav_man = False
+    city_on = False
+    exit_on = False
+    try:
+      from openpilot.common.params import Params
+      _p = Params()
+      nav_man = bool(_p.get_bool("NAPNavigationManeuvers"))
+      city_on = bool(_p.get_bool("NAPCityTurns"))
+      exit_on = bool(_p.get_bool("NAPHighwayExitAssist"))
+    except Exception:
+      pass
+
+    dec = {}
+    sig = {}
+    for path, target in (
+      ("/dev/shm/nap_navigation_decision.json", dec),
+      ("/dev/shm/nap_navigation_signal_status.json", sig),
+    ):
+      try:
+        with open(path, encoding="utf-8") as _f:
+          _raw = _f.read(4097)
+        if len(_raw) <= 4096:
+          _d = json.loads(_raw)
+          if isinstance(_d, dict):
+            target.update(_d)
+      except (OSError, ValueError, TypeError):
+        pass
+
+    dec_fresh = isinstance(dec.get("received_mono"), (int, float)) and 0.0 <= (now_mono - float(dec["received_mono"])) <= 1.2
+    sig_fresh = isinstance(sig.get("time"), (int, float)) and 0.0 <= (now_mono - float(sig["time"])) <= 1.0
+    nt = dec.get("navigation_turn") if (dec_fresh and isinstance(dec.get("navigation_turn"), dict)) else {}
+    nt_req = nt.get("request") if isinstance(nt.get("request"), dict) else {}
+    nt_life = nt.get("lifecycle") if isinstance(nt.get("lifecycle"), dict) else {}
+    exit_seq = dec.get("exit_sequence") if (dec_fresh and isinstance(dec.get("exit_sequence"), dict)) else {}
+
+    blinker_active = bool(sig_fresh and sig.get("active") is True)
+    lamp_verified = bool(nt_req.get("signal_verified") is True)
+    turn_phase = str(nt_life.get("phase") or exit_seq.get("phase") or status.get("phase") or "IDLE")
+    speed_state = str((self._speed_engine_info or {}).get("state") or "CRUISE")
+    can_blink = bool(enabled and intent_mode and nav_man)
+    can_city_turn = bool(can_blink and city_on)
+    can_exit = bool(can_blink and exit_on)
+    dec_reason = str(dec.get("reason") or "") if dec_fresh else ""
+
+    if not enabled:
+      state, reason = "OFF", "Easy Trip disabled"
+    elif not intent_mode:
+      state, reason = "SHADOW", "Shadow mode (no auto blinker/turn)"
+    elif not nav_man:
+      state, reason = "WAITING_PARAM", "NAPNavigationManeuvers OFF"
+    elif not status.get("active"):
+      state, reason = "WAIT_ROUTE", "No active route"
+    elif dec_fresh and (dec.get("driver_steering_override") is True or "takeover" in dec_reason.lower() or "override" in dec_reason.lower()):
+      state, reason = "DRIVER_OVERRIDE", "Driver override cancelled step"
+    elif exit_seq.get("phase") in ("ENTER", "COMMIT") and exit_on:
+      state, reason = "EXIT_CORRIDOR", "Right exit corridor active"
+    elif nt_req.get("direction") in (1, 2) and nt_life.get("phase") in ("TURN", "EXIT") and lamp_verified:
+      state, reason = "TURN_ACTIVE", f"Nav {('left' if nt_req['direction'] == 1 else 'right')} turn active"
+    elif nt_req.get("direction") in (1, 2) and lamp_verified and can_city_turn:
+      state, reason = "TURN_AUTHORIZED", "Lamp verified — awaiting entry"
+    elif blinker_active or (dec_fresh and dec.get("synthetic_indicator_request") in ("left", "right")):
+      state, reason = "BLINKING_WAIT_LAMP", "Synthetic blinker on — awaiting CAN lamp"
+    elif status.get("step_type") in ("turn", "end of road") and not city_on:
+      state, reason = "BLOCKED", "NAPCityTurns OFF"
+    elif dec_fresh and dec_reason and any(k in dec_reason.lower() for k in ("blocked", "disabled", "uncertain", "expired", "cancelled", "missing")):
+      state, reason = "BLOCKED", dec_reason[:44]
+    else:
+      state, reason = "ARMED", "Ready — auto blink + right exit + city turn"
+
+    return {
+      "state": state,
+      "can_blink": can_blink,
+      "can_city_turn": can_city_turn,
+      "can_exit": can_exit,
+      "blinker_active": blinker_active,
+      "lamp_verified": lamp_verified,
+      "turn_phase": turn_phase,
+      "signal_owner": str(dec.get("signal_owner") or "none") if dec_fresh else "none",
+      "source": str(dec.get("source") or "none") if dec_fresh else "none",
+      "speed_state": speed_state,
+      "reason": reason,
+    }
+
   def _sync_nav_maneuvers_param(self, want_on: bool) -> None:
     """Auto-sync `NAPNavigationManeuvers` to Easy Trip Intent mode, restoring prior value."""
     try:
@@ -1071,6 +1159,7 @@ class EasyTripBridge:
     }
     if self._speed_engine_info is not None:
       out["speed_engine"] = self._speed_engine_info
+    out["assistant_authority"] = self._build_assistant_authority(now_mono, cfg, status)
     out["preflight"] = self.preflight
     return fused_dr, out
 

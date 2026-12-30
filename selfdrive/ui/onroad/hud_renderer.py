@@ -508,6 +508,21 @@ class HudRenderer(Widget):
       sub_txt = dest[:26] if dest else 'No dest · pick parked'
 
     et_live = self._et_ctx.get('easy_trip') if isinstance(self._et_ctx.get('easy_trip'), dict) else {}
+    auth = et_live.get('assistant_authority') if isinstance(et_live.get('assistant_authority'), dict) else {}
+    auth_st = str(auth.get('state') or '')
+    if enabled and mode == 'INTENT' and auth_st:
+      _auth_map = {
+        'TURN_ACTIVE': ('TURN ACTIVE', rl.Color(65, 255, 165, 255)),
+        'TURN_AUTHORIZED': ('TURN READY', rl.Color(115, 250, 195, 255)),
+        'EXIT_CORRIDOR': ('EXIT CORRIDOR', rl.Color(95, 235, 255, 255)),
+        'BLINKING_WAIT_LAMP': ('BLINKING...', rl.Color(255, 215, 95, 255)),
+        'DRIVER_OVERRIDE': ('OVERRIDE', rl.Color(255, 165, 85, 255)),
+        'WAITING_PARAM': ('PARAM OFF', rl.Color(255, 120, 95, 255)),
+        'BLOCKED': ('BLOCKED', rl.Color(255, 120, 95, 255)),
+      }
+      if auth_st in _auth_map:
+        _lbl, title_col = _auth_map[auth_st]
+        title_txt = f'EASY TRIP · {_lbl}'
     dist_m = (et_live.get('destination') or {}).get('distance_m') if isinstance(et_live.get('destination'), dict) else None
     if enabled and isinstance(dist_m, (int, float)) and dist_m > 0:
       sub_txt = f'{sub_txt[:18]} · {dist_m / 1609.34:.1f} mi'
@@ -1186,6 +1201,8 @@ class HudRenderer(Widget):
     et_live = self._et_ctx.get('easy_trip') if isinstance(self._et_ctx.get('easy_trip'), dict) else {}
     dist_m = (et_live.get('destination') or {}).get('distance_m') if isinstance(et_live.get('destination'), dict) else None
     r_stat = str(et_live.get('route_status') or '').replace('_', ' ')
+    auth_live = et_live.get('assistant_authority') if isinstance(et_live.get('assistant_authority'), dict) else {}
+    auth_reason = str(auth_live.get('reason') or '') if et_mode == 'INTENT' else ''
     se_live = et_live.get('speed_engine') if isinstance(et_live.get('speed_engine'), dict) else {}
     se_state = str(se_live.get('state') or '')
     se_tag = (
@@ -1210,7 +1227,8 @@ class HudRenderer(Widget):
       head_col = rl.Color(115, 250, 195, 255) if et_mode == 'INTENT' else rl.Color(135, 220, 255, 255)
       dist_txt = f" · {dist_m / 1609.34:.1f} mi" if isinstance(dist_m, (int, float)) and dist_m > 0 else ""
       sub1 = f"{dest or 'No destination selected'}{dist_txt}"
-      sub2 = (f"{se_tag}  ·  " if se_tag else "") + f"Route: {r_stat or 'ready'}" + (f"  ·  {self._nav_map}" if self._nav_map else "")
+      _parts = [x for x in (se_tag, auth_reason, f"Route: {r_stat or 'ready'}", self._nav_map) if x]
+      sub2 = "  ·  ".join(_parts)[:64]
     else:
       head_txt = "NAVIGATION & EASY TRIP"
       head_col = rl.Color(175, 190, 206, 255)

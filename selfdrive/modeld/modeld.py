@@ -34,6 +34,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.controls.lib.tap_lane_change import TapModel
 from openpilot.selfdrive.controls.lib.turn_instruction_refresh import TurnInstructionRefresh
 from openpilot.selfdrive.controls.lib.turn_steering_gate import matching_signal
+from openpilot.selfdrive.controls.lib.turn_context import navigation_signal_matches
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, modeld_pkl_path, load_oob
@@ -431,7 +432,11 @@ def main(demo=False):
       selection_source = 'city_turn_disabled'
     if desire in (log.Desire.turnLeft, log.Desire.turnRight):
       turn_direction = 1 if desire == log.Desire.turnLeft else 2
-      if not matching_signal(sm['carState'], turn_direction):
+      nav_sig_ok = (selection_source == 'navigation_city_turn'
+                    and nav_desire.city_bridge.request is not None
+                    and nav_desire.city_bridge.request.get('direction') == turn_direction
+                    and navigation_signal_matches(sm['carState'], nav_desire.city_bridge.request, time.monotonic()))
+      if not matching_signal(sm['carState'], turn_direction) and not nav_sig_ok:
         desire = log.Desire.none
         selection_source = 'turn_blinker_gate'
     # Keep a location-free trace of intent arbitration for drive diagnosis.

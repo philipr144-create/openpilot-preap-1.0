@@ -483,7 +483,7 @@ class NavigationDesire:
       if exit_raw_lamp:
         self._exit_lamp_mono = now
       exit_sig_ack = False
-      if not exit_raw_lamp and indicator == exit_dir and self._exit_lamp_mono is not None and 0 <= now - self._exit_lamp_mono <= 1.0:
+      if not exit_raw_lamp and indicator == exit_dir and self._exit_lamp_mono is not None and 0 <= now - self._exit_lamp_mono <= 0.85:
         try:
           with open(self.signal_status_path) as _es:
             _eraw = _es.read(4097)

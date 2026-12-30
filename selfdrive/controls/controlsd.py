@@ -16,7 +16,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.lane_position_coordinator import LanePositionCoordinator, turn_maneuver_active
 from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit, NavigationTurnCommit
-from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
+from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent, navigation_turn_intent
 from openpilot.selfdrive.controls.lib.turn_geometry_shaping import LowSpeedTurnGeometry
 from openpilot.selfdrive.controls.lib.low_speed_path_fallback import LowSpeedPathFallback
 from openpilot.selfdrive.controls.lib.rolling_entry_shadow import RollingEntryShadow
@@ -369,11 +369,14 @@ class Controls:
     decision = getattr(self.navigation_turn_commit, 'decision', None)
     ctrl_now = time.monotonic()
     manual_city_intent = manual_turn_intent(CS, decision, model_v2, ctrl_now)
+    nav_city_intent = navigation_turn_intent(CS, decision, model_v2, ctrl_now)
     # Keep the existing validated executor and rolling-entry geometry limits.
-    # A lamp by itself is not a qualified manual turn.
+    # Both physical-stalk turns and verified synthetic navigation turns share
+    # the same city-turn path conditioning; a lamp alone is never enough.
     manual_city_conditioning = (self.nap_city_turns_enabled and CC.latActive
-                                and manual_turn_intent(CS, decision, model_v2, ctrl_now, approach=True))
-    city_turn_path = manual_city_conditioning or manual_city_intent or getattr(self.navigation_turn_commit, 'active', False)
+                                and (manual_turn_intent(CS, decision, model_v2, ctrl_now, approach=True)
+                                     or navigation_turn_intent(CS, decision, model_v2, ctrl_now, approach=True)))
+    city_turn_path = manual_city_conditioning or manual_city_intent or nav_city_intent or getattr(self.navigation_turn_commit, 'active', False)
     # City turns must follow their model/commit path through the normal safety
     # limits, without an extra entrance-radius expansion or steering delay.
     wide_turns_enabled = getattr(self, 'wide_low_speed_turns_enabled', False) and not city_turn_path and not getattr(self, 'nap_turn_rate_assist_active', False)
@@ -557,7 +560,7 @@ class Controls:
     new_desired_curvature = self.dynamic_turn_tracking.update(
       tracking_base, self.curvature, CS.vEgo, model_v2, tracking_plan,
       enabled=(self.dynamic_turn_tracking_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
-               and not scarab and not manual_city_conditioning and not manual_city_intent
+               and not scarab and not manual_city_conditioning and not manual_city_intent and not nav_city_intent
                and not self.navigation_turn_commit.unified_manual.active),
       active=CC.latActive,
       healthy=(self.sm.all_checks(['modelV2', 'liveCalibration', 'carState', 'liveParameters'])
@@ -666,22 +669,34 @@ class Controls:
     # An opposite request is changed to zero only while the verified guard
     # is active. All ordinary curvature/rate and actuator limits still apply.
     # ----------------------------------------------------------
-    city_direction_guard = (
-      CC.latActive
-      and one_blinker
-      and nap_turn_speed_mph <= 25.0
+    _nav_req = ((decision or {}).get('navigation_turn') or {}).get('request') if isinstance(decision, dict) else None
+    _nav_dir = _nav_req.get('direction') if isinstance(_nav_req, dict) else 0
+    _manual_guard = (
+      one_blinker
       and manual_city_intent
       and self.navigation_turn_commit.unified_manual.direction_guard
       and self.navigation_turn_commit.side == ('left' if CS.leftBlinker else 'right')
+    )
+    _nav_guard = (
+      nav_city_intent
+      and _nav_dir in (1, 2)
+      and self.navigation_turn_commit.active
+      and not (CS.leftBlindspot if _nav_dir == 1 else CS.rightBlindspot)
+    )
+    city_direction_guard = (
+      CC.latActive
+      and nap_turn_speed_mph <= 25.0
+      and (_manual_guard or _nav_guard)
       and not CS.steeringPressed
       and not getattr(CS, "steeringDisengage", False)
       and CS.canValid
     )
 
     if city_direction_guard:
-      if CS.leftBlinker and new_desired_curvature > 0.0:
+      _guard_dir = _nav_dir if _nav_guard else (1 if CS.leftBlinker else 2)
+      if _guard_dir == 1 and new_desired_curvature > 0.0:
         new_desired_curvature = 0.0
-      elif CS.rightBlinker and new_desired_curvature < 0.0:
+      elif _guard_dir == 2 and new_desired_curvature < 0.0:
         new_desired_curvature = 0.0
 
       # Only a current, paired, model-owned turn may soften new wind-in.

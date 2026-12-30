@@ -42,12 +42,28 @@ class NavigationCityTurn:
   def step(self, state, distance, cs, cc, *, now, enabled, model, model_valid,
            physical_direction=0, signal_status=None, actual_curvature=None):
     if not navigation_source_valid(state,now) or type(distance) not in (int,float) or not math.isfinite(distance):
-      # Short 1.0 s grace while already accepted/blinking so transient GPS jitter doesn't turn a held blinker into a 1-tap flash.
-      if (self.accepted() and physical_direction==0 and not cs.steeringPressed
+      # Only hold across brief missing-snapshot / mild DR jitter — NEVER across
+      # explicit disable, route switch, ambiguity, expired route, or gps_age_s > 1.5 s.
+      _hard_revoke = False
+      if isinstance(state, dict):
+        _q = state.get('position_quality') if isinstance(state.get('position_quality'), dict) else {}
+        _gps_age = _q.get('gps_age_s')
+        _exp = state.get('expires_mono')
+        _hard_revoke = (
+          state.get('enabled') is not True
+          or state.get('route_active') is not True
+          or state.get('route_state') != 'active'
+          or bool(state.get('pause_reason'))
+          or (self.key is not None and state.get('route_id') != self.key[0])
+          or _q.get('path_ambiguous') is True
+          or (type(_exp) in (int, float) and math.isfinite(_exp) and now >= _exp)
+          or (type(_gps_age) in (int, float) and math.isfinite(_gps_age) and _gps_age > 1.5)
+        )
+      if (not _hard_revoke and self.accepted() and physical_direction==0 and not cs.steeringPressed
           and not getattr(cs,'steeringDisengage',False)):
         if self._invalid_since is None:
           self._invalid_since=now
-        if 0<=now-self._invalid_since<=1.0:
+        if 0<=now-self._invalid_since<=0.75:
           hold_ind = self.direction if (self.request and self.request.get('signal_source')=='synthetic_feedback') else 0
           return self._result('none',hold_ind,'NAVIGATION_SOURCE_HOLD')
       self._invalid_since=None
@@ -125,7 +141,7 @@ class NavigationCityTurn:
     angle=angle if type(angle) in (int,float) and math.isfinite(angle) and -180<=angle<=180 else None
     self.request=dict(version=1,owner='navigation',controller=self.controller,route_id=key[0],
       maneuver_id=key[1],key=token,direction=direction,kind=self.kind,lease_mono=now,
-      source_mono=state['received_mono'],expires_mono=min(state['expires_mono'],state['received_mono']+1.5-state['position_quality']['gps_age_s']),
+      source_mono=state['received_mono'],expires_mono=min(state['expires_mono'],state['received_mono']+2.2-state['position_quality']['gps_age_s']),
       city_enabled=bool(enabled),route_authorized=True,signal_verified=verified,
       stationary_wait_allowed=bool(0<=cs.vEgo<=.3 and getattr(cc,'enabled',False)),
       expected_angle_deg=angle,
@@ -174,7 +190,7 @@ class NavigationCityTurn:
       self.withdraw('HANDOFF_FINISHED_OR_REVOKED')
       return self._result('none',0,'HANDOFF_FINISHED_OR_REVOKED')
     self.request=dict(self.request,lease_mono=now,source_mono=state['received_mono'],
-      expires_mono=min(state['expires_mono'],state['received_mono']+1.5-state['position_quality']['gps_age_s']),
+      expires_mono=min(state['expires_mono'],state['received_mono']+2.2-state['position_quality']['gps_age_s']),
       release_only=True,release_started_mono=self.handoff_started,release_until_mono=self.handoff_started+3.,
       stationary_wait_allowed=False,queued_maneuver_id=incoming[1] if next_step else None)
     return self._result('none',0,'SHARED_LONGITUDINAL_HANDOFF')

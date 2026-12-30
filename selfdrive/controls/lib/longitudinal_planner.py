@@ -1239,10 +1239,14 @@ class LongitudinalPlanner:
     if self._is_preap:
       cs, model = sm['carState'], sm['modelV2']
       turn_now = time.monotonic()
+      _nt_req = ((turn_decision or {}).get('navigation_turn') or {}).get('request') if isinstance(turn_decision, dict) else None
+      _nt_dir = _nt_req.get('direction') if isinstance(_nt_req, dict) and _nt_req.get('direction') in (1, 2) else None
+      _exp_dir = _nt_dir if _nt_dir in (1, 2) else (1 if cs.leftBlinker else 2 if cs.rightBlinker else None)
       turn_valid = (sm.all_checks(service_list=['carState', 'carControl', 'modelV2', 'controlsState'])
                     and city_turn_intent(cs, turn_decision, model, turn_now)
+                    and _exp_dir in (1, 2)
                     and turn_decision.get('final_desire') ==
-                      ('turnLeft' if cs.leftBlinker else 'turnRight')
+                      ('turnLeft' if _exp_dir == 1 else 'turnRight')
                     and bool(sm['carControl'].latActive))
       # Restrictive corner speed & combined-accel ceiling applies in both Normal
       # and Experimental Mode (auto-switch enters Experimental below 35 mph).
@@ -1254,7 +1258,7 @@ class LongitudinalPlanner:
         left_blinker=bool(cs.leftBlinker), right_blinker=bool(cs.rightBlinker),
         actual_curvature=float(sm['controlsState'].curvature),
         gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed or getattr(cs, 'brake', 0.0) > 0.0),
-        now=turn_now, turn_authorized=turn_valid)
+        now=turn_now, turn_authorized=turn_valid, signal_direction=_nt_dir)
       if turn_speed_cap is not None:
         v_cruise = min(v_cruise, turn_speed_cap)
       if scarab_turn_accel_upper is not None:
