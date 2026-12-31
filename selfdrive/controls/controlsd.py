@@ -560,7 +560,7 @@ class Controls:
     new_desired_curvature = self.dynamic_turn_tracking.update(
       tracking_base, self.curvature, CS.vEgo, model_v2, tracking_plan,
       enabled=(self.dynamic_turn_tracking_enabled and self.CP.carFingerprint == "TESLA_MODEL_S_PREAP"
-               and not scarab and not manual_city_conditioning and not manual_city_intent and not nav_city_intent
+               and not scarab and not manual_city_conditioning and not manual_city_intent and not (nav_city_intent and self.navigation_turn_commit.active)
                and not self.navigation_turn_commit.unified_manual.active),
       active=CC.latActive,
       healthy=(self.sm.all_checks(['modelV2', 'liveCalibration', 'carState', 'liveParameters'])
@@ -677,9 +677,11 @@ class Controls:
       and self.navigation_turn_commit.unified_manual.direction_guard
       and self.navigation_turn_commit.side == ('left' if CS.leftBlinker else 'right')
     )
+    _nav_phase = (((decision or {}).get('navigation_turn') or {}).get('lifecycle') or {}).get('phase') if isinstance(decision, dict) else None
     _nav_guard = (
       nav_city_intent
       and _nav_dir in (1, 2)
+      and _nav_phase in ('TURN', 'EXIT')
       and self.navigation_turn_commit.active
       and not (CS.leftBlindspot if _nav_dir == 1 else CS.rightBlindspot)
     )
@@ -694,9 +696,10 @@ class Controls:
 
     if city_direction_guard:
       _guard_dir = _nav_dir if _nav_guard else (1 if CS.leftBlinker else 2)
-      if _guard_dir == 1 and new_desired_curvature > 0.0:
+      # Ignore tiny straight-road micro-jitter (< 0.002) to avoid twitchy zero-clamping.
+      if _guard_dir == 1 and new_desired_curvature > (0.002 if _nav_guard else 0.0):
         new_desired_curvature = 0.0
-      elif _guard_dir == 2 and new_desired_curvature < 0.0:
+      elif _guard_dir == 2 and new_desired_curvature < (-0.002 if _nav_guard else 0.0):
         new_desired_curvature = 0.0
 
       # Only a current, paired, model-owned turn may soften new wind-in.

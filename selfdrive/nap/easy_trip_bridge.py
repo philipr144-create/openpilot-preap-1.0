@@ -134,6 +134,8 @@ def write_config(updates: Dict[str, Any], path: Path = DEFAULT_CONFIG_PATH) -> D
     cfg["enabled"] = bool(updates["enabled"])
   if "voice_intent_enabled" in updates:
     cfg["voice_intent_enabled"] = bool(updates["voice_intent_enabled"])
+  if "speed_assist_enabled" in updates:
+    cfg["speed_assist_enabled"] = bool(updates["speed_assist_enabled"])
   if "mode" in updates:
     cfg["mode"] = "intent" if str(updates["mode"]).strip().lower() == "intent" else "shadow"
   if "destination_text" in updates:
@@ -479,6 +481,7 @@ class EasyTripBridge:
     self._voice_hold_until: float = -1e9
     self._last_good_rm: Optional[dict] = None
     self._last_good_rm_mono: float = -1e9
+    self._inactive_since_mono: Optional[float] = None
     self._off_route_since: Optional[float] = None
     self._last_reroute_mono: float = -1e9
     self._last_moving_hdg_err: float = 0.0
@@ -557,12 +560,22 @@ class EasyTripBridge:
     road_match: Optional[dict],
   ) -> None:
     """Publish v4 nav snapshot matching `navigation_desire.read_navigation()`."""
-    if self.easy_trip is None or self.easy_trip.active_route is None or not status.get("active"):
-      self._release_nav_snapshot(now_mono, "No active Easy Trip route")
-      return
     if not self._cfg["enabled"] or self._cfg["mode"] != "intent":
+      self._inactive_since_mono = None
       self._release_nav_snapshot(now_mono, "Easy Trip not in intent mode")
       return
+    if self.easy_trip is None or self.easy_trip.active_route is None:
+      self._inactive_since_mono = None
+      self._release_nav_snapshot(now_mono, "No active Easy Trip route")
+      return
+    if not status.get("active"):
+      # Hold across brief <=2.0 s transient status flickers to stop mid-drive Navigation influence is off flapping.
+      if self._inactive_since_mono is None:
+        self._inactive_since_mono = now_mono
+      if (now_mono - self._inactive_since_mono) >= 2.0:
+        self._release_nav_snapshot(now_mono, "No active Easy Trip route")
+      return
+    self._inactive_since_mono = None
     step_type = str(status.get("step_type") or "").strip()
     if not step_type:
       self._release_nav_snapshot(now_mono, "No upcoming maneuver")
@@ -628,8 +641,9 @@ class EasyTripBridge:
     if self.easy_trip.active_route is not None:
       mid = str(status.get("step_maneuver_id") or "")
       for st in self.easy_trip.active_route.steps:
-        if st.maneuver_id == mid and st.branch_bearing_diff_deg is not None:
-          payload["turn_context"] = {"expected_angle_deg": round(float(st.branch_bearing_diff_deg), 1)}
+        if st.maneuver_id == mid:
+          if st.branch_bearing_diff_deg is not None:
+            payload["turn_context"] = {"expected_angle_deg": round(float(st.branch_bearing_diff_deg), 1), "used_for_steering": False}
           break
     blob = json.dumps(payload, separators=(",", ":"), allow_nan=False)
     if len(blob) <= 2048:
@@ -854,8 +868,13 @@ class EasyTripBridge:
       state, reason = "WAITING_PARAM", "NAPNavigationManeuvers OFF"
     elif not status.get("active"):
       state, reason = "WAIT_ROUTE", "No active route"
+    elif status.get("step_type") == "arrive" and float(status.get("distance_m") or 999.0) <= 200.0 and not status.get("moving", True):
+      state, reason = "ARRIVING", "Near destination"
     elif dec_fresh and (dec.get("driver_steering_override") is True or "takeover" in dec_reason.lower() or "override" in dec_reason.lower()):
-      state, reason = "DRIVER_OVERRIDE", "Driver override cancelled step"
+      if status.get("step_type") == "arrive":
+        state, reason = "ARMED", "Approaching destination"
+      else:
+        state, reason = "DRIVER_OVERRIDE", "Driver override cancelled step"
     elif exit_seq.get("phase") in ("ENTER", "COMMIT") and exit_on:
       state, reason = "EXIT_CORRIDOR", "Right exit corridor active"
     elif status.get("step_type") in ("on ramp", "merge") and dec_fresh and dec.get("synthetic_indicator_request") in ("left", "right"):

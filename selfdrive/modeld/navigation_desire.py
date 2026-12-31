@@ -383,6 +383,10 @@ class NavigationDesire:
     if (self.city_bridge.accepted() or self.city_bridge.handoff_active(now)) and state['route_id']==self.city_bridge.key[0]:
       side='left' if self.city_bridge.direction==1 else 'right'
     if side is None:
+      if kind in ('depart', 'arrive', 'continue', 'new name') and modifier in ('straight', '', 'none'):
+        return result('none', 'Route following — ' + kind)
+      if kind in ('roundabout', 'rotary', 'roundabout turn'):
+        return result('none', 'Roundabout speed assist active (~8 mph)')
       return result('none', 'Unsupported direction; no U-turn or sharp-turn automation')
     if not reliable_position(state):
       if (self.turn_guidance_started or self.confirmed) and speed < 1.0:

@@ -560,10 +560,10 @@ def main(demo=False):
                                       tap_signal_active=tap_signal_active,
                                       manual_turn_direction=DH.manual_turn_direction,
                                       city_turns_enabled=DH.manual_turns_enabled,
-                                      manual_turn_blocked=DH.manual_entry.blocked,
-                                      manual_turn_continuing=DH.manual_entry.started is not None,
-                                      manual_turn_phase=DH.manual_entry.phase,
-                                      manual_turn_reason=DH.manual_entry.reason,
+                                      manual_turn_blocked=shared_intent.blocked,
+                                      manual_turn_continuing=shared_intent.started is not None,
+                                      manual_turn_phase=shared_intent.phase,
+                                      manual_turn_reason=shared_intent.reason,
                                       city_turn_diagnostics=(shared_diag := shared_intent.diagnostics(time.monotonic(), DH.manual_turn_gates)),
                                       city_turn_plan=shared_turn)
     nav_desire.publish_diagnostics()

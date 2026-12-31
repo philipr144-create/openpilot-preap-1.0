@@ -309,7 +309,8 @@ def geocode_offline(
       dist_km = _haversine_m(near_lat, near_lon, lat, lon) / 1000.0
     zip_bonus = -5.0 if (target_zip and zcode == target_zip) else 0.0
     poi_bonus = -1.5 if str(hw).startswith("poi:") else 0.0
-    score = float(bm25) + zip_bonus + poi_bonus + min(20.0, dist_km * 0.08)
+    # Uncapped progressive distance penalty so local towns/POIs beat same-name hits 85+ miles away.
+    score = float(bm25) + zip_bonus + poi_bonus + (dist_km * 0.15)
     desc_parts = [p for p in (label, county, zcode) if p]
     results.append({
       "label": label,
