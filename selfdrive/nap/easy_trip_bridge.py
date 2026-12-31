@@ -482,6 +482,7 @@ class EasyTripBridge:
     self._last_good_rm: Optional[dict] = None
     self._last_good_rm_mono: float = -1e9
     self._inactive_since_mono: Optional[float] = None
+    self._route_gen: int = 0
     self._off_route_since: Optional[float] = None
     self._last_reroute_mono: float = -1e9
     self._last_moving_hdg_err: float = 0.0
@@ -551,6 +552,25 @@ class EasyTripBridge:
     except OSError:
       pass
 
+  def _pause_nav_snapshot(self, now_mono: float, reason: str) -> None:
+    """Pause guidance while keeping Easy Trip enabled=True (prevents fake 'Navigation influence is off' flaps)."""
+    try:
+      _atomic_write_json(
+        self.nav_snapshot_path,
+        {
+          "version": 4,
+          "enabled": True,
+          "route_active": False,
+          "route_state": "inactive",
+          "received_mono": round(now_mono, 3),
+          "expires_mono": round(now_mono + 2.5, 3),
+          "pause_reason": reason[:120],
+        },
+      )
+      self._owns_nav_snapshot = True
+    except OSError:
+      pass
+
   def _publish_nav_snapshot(
     self,
     *,
@@ -569,16 +589,15 @@ class EasyTripBridge:
       self._release_nav_snapshot(now_mono, "No active Easy Trip route")
       return
     if not status.get("active"):
-      # Hold across brief <=2.0 s transient status flickers to stop mid-drive Navigation influence is off flapping.
       if self._inactive_since_mono is None:
         self._inactive_since_mono = now_mono
       if (now_mono - self._inactive_since_mono) >= 2.0:
-        self._release_nav_snapshot(now_mono, "No active Easy Trip route")
+        self._pause_nav_snapshot(now_mono, "Waiting for route lock")
       return
     self._inactive_since_mono = None
     step_type = str(status.get("step_type") or "").strip()
-    if not step_type:
-      self._release_nav_snapshot(now_mono, "No upcoming maneuver")
+    if not step_type or status.get("off_route"):
+      self._pause_nav_snapshot(now_mono, "Rerouting / waiting for route lock")
       return
     rm = road_match or {}
     fdr = fused_dr or {}
@@ -653,16 +672,23 @@ class EasyTripBridge:
       except OSError:
         pass
 
-  def _load_cached_route(self, dest_key: str) -> bool:
+  def _load_cached_route(self, dest_key: str, origin_lat: Optional[float] = None, origin_lon: Optional[float] = None) -> bool:
     if self.easy_trip is None or not dest_key:
       return False
     try:
       data = json.loads(self.route_cache_path.read_text(encoding="utf-8"))
       if data.get("dest_key") == dest_key and isinstance(data.get("osrm_route"), dict):
-        route_id = f"et-{abs(hash(dest_key)) % 1000000}"
+        poly = _polyline_from_osrm(data["osrm_route"])
+        # Reject stale cached routes from a different starting point (>250 m away!)
+        if origin_lat is not None and origin_lon is not None and len(poly) >= 2:
+          prog_xt = _project_onto_polyline(float(origin_lat), float(origin_lon), poly)
+          if prog_xt is None or prog_xt[1] > 250.0:
+            return False
+        self._route_gen += 1
+        route_id = f"et-{abs(hash(dest_key)) % 100000}-{self._route_gen}"
         label = str(data.get("label") or dest_key)[:60]
         self.easy_trip.start_osrm_route(route_id, label, data["osrm_route"])
-        self._route_polyline = _polyline_from_osrm(data["osrm_route"])
+        self._route_polyline = poly
         self._active_dest_key = dest_key
         self._requested_dest_key = dest_key
         self._route_status = "cached_offline_ready"
@@ -688,7 +714,9 @@ class EasyTripBridge:
     if not force:
       if dest_key == self._active_dest_key or dest_key == self._requested_dest_key:
         return
-      if self._load_cached_route(dest_key):
+      _o_lat = fused_dr.get('lat') if isinstance(fused_dr, dict) else None
+      _o_lon = fused_dr.get('lon') if isinstance(fused_dr, dict) else None
+      if self._load_cached_route(dest_key, _o_lat, _o_lon):
         return
     if fused_dr is None or fused_dr.get("lat") is None or fused_dr.get("lon") is None:
       self._route_status = "waiting_for_gps"
@@ -748,7 +776,8 @@ class EasyTripBridge:
     if dest_key != self._dest_key(self._cfg):
       return
     try:
-      route_id = f"et-{abs(hash(dest_key)) % 1000000}"
+      self._route_gen += 1
+      route_id = f"et-{abs(hash(dest_key)) % 100000}-{self._route_gen}"
       self.easy_trip.start_osrm_route(route_id, label, osrm_route)
       self._route_polyline = _polyline_from_osrm(osrm_route)
       self._active_dest_key = dest_key
@@ -1153,10 +1182,12 @@ class EasyTripBridge:
       self._last_voice_prompt = ""
 
     # Auto-reroute from current fused position if persistently off_route (e.g., stale cache or missed turn).
-    if status.get("off_route") and cfg["enabled"] and fused_dr is not None and self._dest_key(cfg):
+    _gps_sig = float((fused_dr or {}).get("sigma_pos_m") or 999.0)
+    if (status.get("off_route") and cfg["enabled"] and fused_dr is not None
+        and self._dest_key(cfg) and _gps_sig <= 30.0 and eff_speed >= 2.0):
       if self._off_route_since is None:
         self._off_route_since = now_mono
-      elif (now_mono - self._off_route_since) >= 6.0 and (now_mono - self._last_reroute_mono) >= 15.0:
+      elif (now_mono - self._off_route_since) >= 8.0 and (now_mono - self._last_reroute_mono) >= 30.0:
         self._last_reroute_mono = now_mono
         self._off_route_since = now_mono
         self._maybe_start_route_fetch(cfg, fused_dr, force=True)
@@ -1223,3 +1254,56 @@ def validate_route_offline(
     return True, f"Verified: {dist_m / 1609.34:.1f} mi · {len(steps)} steps (offline)", route
   except Exception as exc:
     return False, f"Cannot route to destination: {str(exc)[:56]}", None
+
+
+def save_preset(
+  name: str,
+  label: str,
+  lat: float,
+  lon: float,
+  *,
+  presets_path: Path = Path("/data/nap_destination_presets.json"),
+  max_presets: int = 12,
+) -> list:
+  """Atomically add/update a saved favorite in nap_destination_presets.json."""
+  clean_name = str(name or "").strip()[:32]
+  if not clean_name:
+    raise ValueError("Preset name required")
+  if not (math.isfinite(lat) and math.isfinite(lon) and -85.0 <= lat <= 85.0 and -180.0 <= lon <= 180.0):
+    raise ValueError("Invalid coordinates")
+  data = {"version": 1, "presets": []}
+  try:
+    if presets_path.is_file():
+      raw = json.loads(presets_path.read_text(encoding="utf-8"))
+      if isinstance(raw, dict) and isinstance(raw.get("presets"), list):
+        data = raw
+  except (OSError, ValueError, TypeError):
+    pass
+  presets = [p for p in data["presets"] if isinstance(p, dict) and str(p.get("name", "")).strip().lower() != clean_name.lower()]
+  presets.append({
+    "name": clean_name,
+    "label": str(label or clean_name).strip()[:96],
+    "location": [round(float(lon), 6), round(float(lat), 6)],
+  })
+  data["version"] = 1
+  data["presets"] = presets[-max_presets:]
+  _atomic_write_json(presets_path, data)
+  return data["presets"]
+
+
+def delete_preset(
+  name: str,
+  *,
+  presets_path: Path = Path("/data/nap_destination_presets.json"),
+) -> list:
+  target = str(name or "").strip().lower()
+  data = {"version": 1, "presets": []}
+  try:
+    if presets_path.is_file():
+      raw = json.loads(presets_path.read_text(encoding="utf-8"))
+      if isinstance(raw, dict) and isinstance(raw.get("presets"), list):
+        data["presets"] = [p for p in raw["presets"] if isinstance(p, dict) and str(p.get("name", "")).strip().lower() != target]
+        _atomic_write_json(presets_path, data)
+  except (OSError, ValueError, TypeError):
+    pass
+  return data["presets"]

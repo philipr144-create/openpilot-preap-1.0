@@ -24,12 +24,14 @@ try:
     record_recent as record_easy_trip_recent,
     search_destinations as search_easy_trip_destinations,
     validate_route_offline as validate_easy_trip_route,
+    save_preset as save_easy_trip_preset,
   )
 except Exception:
   read_easy_trip_config = None
   write_easy_trip_config = None
   record_easy_trip_recent = None
   search_easy_trip_destinations = None
+  save_easy_trip_preset = None
 
 HEADER_HEIGHT = 80
 HEAD_BUTTON_FONT_SIZE = 40
@@ -97,6 +99,11 @@ class HomeLayout(Widget):
     self._et_clear_rect = rl.Rectangle(0, 0, 0, 0)
     self.route_error = False
     self._et_search_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_save_here_rect = rl.Rectangle(0, 0, 0, 0)
+    self._chip_rects = []  # list[(rl.Rectangle, chip_key)]
+    self._active_chip = 'favs'
+    self._save_here_coords = None
+    self._save_here_keyboard = Keyboard(max_text_size=28)
     self._route_items = []  # parallel list of destination dicts for tappable rows
 
     self._prime_widget = PrimeWidget()
@@ -141,7 +148,7 @@ class HomeLayout(Widget):
   def _load_routes(self):
     try:
       data = json.loads(PRESETS_PATH.read_text())
-      self.route_presets = data.get('presets', [])[:6] if isinstance(data, dict) else []
+      self.route_presets = data.get('presets', [])[:12] if isinstance(data, dict) else []
     except (OSError, ValueError):
       self.route_presets = []
     self.et_cfg = self._load_et_cfg()
@@ -234,6 +241,7 @@ class HomeLayout(Widget):
           src_lbl = 'Saved preset' if src == 'preset' else ('Offline Missouri index' if src == 'offline' else ('Coordinates' if src == 'offline_coords' else 'Online search'))
           self.route_message = f'{src_lbl} · {len(hits)} match(es) — tap one below.'
         elif src == 'offline_no_internet':
+          self.route_error = True
           self.route_message = 'Not found offline and no internet connection for business lookup.'
         else:
           self.route_error = True
@@ -244,6 +252,91 @@ class HomeLayout(Widget):
         self.route_busy = False
 
     threading.Thread(target=work, name='nap-et-search', daemon=True).start()
+
+  def _current_gps_fix(self):
+    fdr = self.et_status.get('fused_dr') or self.et_status.get('gps') or {}
+    if isinstance(fdr, dict):
+      lv = fdr.get('lat') if 'lat' in fdr else fdr.get('latitude')
+      nv = fdr.get('lon') if 'lon' in fdr else fdr.get('longitude')
+      if isinstance(lv, (int, float)) and isinstance(nv, (int, float)):
+        return float(lv), float(nv)
+    return None, None
+
+  def _open_save_here(self):
+    if save_easy_trip_preset is None:
+      self.route_error = True
+      self.route_message = 'Save Here unavailable.'
+      return
+    lat, lon = self._current_gps_fix()
+    if lat is None or lon is None:
+      self.route_error = True
+      self.route_message = 'Waiting for GPS fix before saving this location.'
+      return
+    road = str((self.et_status.get('road') or {}).get('name') or '').strip()
+    self._save_here_coords = (lat, lon, road)
+    self._save_here_keyboard.reset(min_text_size=1)
+    self._save_here_keyboard.set_title('Name this saved spot')
+    self._save_here_keyboard.set_text(road[:24] if road else 'Saved Spot')
+    self._save_here_keyboard.set_callback(self._on_save_here_submit)
+    gui_app.push_widget(self._save_here_keyboard)
+
+  def _on_save_here_submit(self, result: DialogResult):
+    if result != DialogResult.CONFIRM or self._save_here_coords is None:
+      return
+    name = (self._save_here_keyboard.text or '').strip()[:28]
+    if not name:
+      return
+    lat, lon, road = self._save_here_coords
+    label = f'{road} ({lat:.4f}, {lon:.4f})' if road else f'Saved GPS ({lat:.4f}, {lon:.4f})'
+    try:
+      save_easy_trip_preset(name, label, lat, lon)
+      self._load_routes()
+      self._active_chip = 'favs'
+      self.search_active = False
+      self.route_error = False
+      self.route_message = f'Saved "{name}" to Favorites — 1 tap from now on!'
+    except Exception as exc:
+      self.route_error = True
+      self.route_message = f'Could not save: {str(exc)[:48]}'
+
+  def _activate_chip(self, chip_key: str):
+    self._active_chip = chip_key
+    if chip_key == 'favs':
+      self.search_active = False
+      self.search_results = []
+      self.route_error = False
+      self.route_message = 'Tap a Favorite or use a town/type chip — zero typing!'
+      return
+    near_lat, near_lon = self._current_gps_fix()
+    self.route_busy = True
+    self.search_active = True
+    self.search_results = []
+    self.route_error = False
+    self.route_message = f'Loading {chip_key.replace("_", " ")}…'
+    def work():
+      try:
+        if chip_key in ('gas_ev', 'food', 'store', 'medical', 'school'):
+          if near_lat is None or near_lon is None:
+            self.route_error = True
+            self.route_message = 'Waiting for GPS fix to show nearby places.'
+            return
+          from openpilot.selfdrive.nap.offline_router import search_by_category
+          hits = search_by_category(chip_key, near_lat, near_lon, limit=6)
+          self.search_results = hits
+          self.route_error = not hits
+          self.route_message = f'{len(hits)} nearby match(es) — tap one below.' if hits else 'No nearby offline places found.'
+        else:
+          hits, _ = search_easy_trip_destinations(chip_key, near_lat=near_lat, near_lon=near_lon, limit=6, allow_online=False)
+          self.search_results = hits
+          self.route_error = not hits
+          self.route_message = f'{chip_key.title()}: {len(hits)} match(es) — tap one.' if hits else f'No offline matches for {chip_key}.'
+      except Exception as exc:
+        self.route_error = True
+        self.route_message = f'Lookup error: {str(exc)[:48]}'
+      finally:
+        self.route_busy = False
+    threading.Thread(target=work, name='nap-et-chip', daemon=True).start()
+
 
   def _setup_callbacks(self):
     self.update_alert.set_dismiss_callback(lambda: self._set_state(HomeLayoutState.HOME))
@@ -372,11 +465,20 @@ class HomeLayout(Widget):
         self.route_message = 'Destination cleared.'
       elif rl.check_collision_point_rec(mouse_pos, self._et_search_rect) and not self.route_busy:
         self._open_search_keyboard()
+      elif rl.check_collision_point_rec(mouse_pos, self._et_save_here_rect) and not self.route_busy:
+        self._open_save_here()
       elif not self.route_busy:
-        for index, row in enumerate(self.route_rows):
-          if rl.check_collision_point_rec(mouse_pos, row) and index < len(self._route_items):
-            self._start_route(self._route_items[index])
+        hit_chip = False
+        for c_rect, c_key in self._chip_rects:
+          if rl.check_collision_point_rec(mouse_pos, c_rect):
+            self._activate_chip(c_key)
+            hit_chip = True
             break
+        if not hit_chip:
+          for index, row in enumerate(self.route_rows):
+            if rl.check_collision_point_rec(mouse_pos, row) and index < len(self._route_items):
+              self._start_route(self._route_items[index])
+              break
 
   def _render_header(self):
     font = gui_app.font(FontWeight.MEDIUM)
@@ -474,48 +576,89 @@ class HomeLayout(Widget):
     self._render_pill(self._et_speed_rect, 'Speed: ON' if s_on else 'Speed: OFF', s_on, rl.Color(120, 92, 220, 255))
     self._render_pill(self._et_clear_rect, 'Clear', False, rl.Color(110, 52, 52, 255))
 
-    # Row 2: Big 1-tap Search bar (streets, Missouri businesses, ZIP, or lat, lon)
-    sy = by + bh + 20
-    self._et_search_rect = rl.Rectangle(x + 24, sy, w - 48, 86)
+    # Row 2: Search bar + 1-tap "+ Save Here" GPS pin button
+    sy = by + bh + 16
+    save_w = 270
+    self._et_search_rect = rl.Rectangle(x + 24, sy, w - 48 - save_w - 14, 78)
+    self._et_save_here_rect = rl.Rectangle(x + 24 + self._et_search_rect.width + 14, sy, save_w, 78)
     rl.draw_rectangle_rounded(self._et_search_rect, 0.14, 10, rl.Color(30, 62, 92, 255))
-    search_lbl = 'Search address, street, business, or ZIP…'
-    gui_label(rl.Rectangle(x + 52, sy, w - 104, 86), search_lbl, 34, rl.Color(210, 232, 248, 255), font_weight=FontWeight.BOLD)
+    gui_label(rl.Rectangle(x + 48, sy, self._et_search_rect.width - 48, 78), 'Search street, business, ZIP…', 32, rl.Color(210, 232, 248, 255), font_weight=FontWeight.BOLD)
+    rl.draw_rectangle_rounded(self._et_save_here_rect, 0.14, 10, rl.Color(24, 138, 112, 255))
+    gui_label(self._et_save_here_rect, '+ Save Here', 30, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
 
-    # Row 3: Either Search Results pick-list OR Presets + Recents
+    # Row 3: Zero-typing Town & Category Quick-Chips (100% offline!)
+    cy = sy + 92
+    chips = [
+      ('favs', 'Favs'), ('Richland', 'Richland'), ('Lebanon', 'Lebanon'), ('St Robert', 'St Robert'),
+      ('gas_ev', 'Gas/EV'), ('food', 'Food'), ('store', 'Store'), ('medical', 'Medical'), ('school', 'School'),
+    ]
+    cgap = 8
+    cw = (w - 48 - cgap * (len(chips) - 1)) / len(chips)
+    self._chip_rects = []
+    for ci, (ckey, clbl) in enumerate(chips):
+      cr = rl.Rectangle(x + 24 + ci * (cw + cgap), cy, cw, 54)
+      self._chip_rects.append((cr, ckey))
+      c_act = (self._active_chip == ckey and (ckey != 'favs' or not self.search_active))
+      rl.draw_rectangle_rounded(cr, 0.22, 8, rl.Color(42, 148, 212, 255) if c_act else rl.Color(32, 46, 62, 255))
+      gui_label(cr, clbl, 24, rl.WHITE if c_act else rl.Color(195, 215, 232, 255), font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+
+    # Row 4: Big 2x4 Favorites Grid (zero typing!) OR distance-ranked Chip/Search list
     self.route_rows = []
     self._route_items = []
-    list_y = sy + 106
+    list_y = cy + 68
+    avail_h = max(120, (y + h - 82) - list_y)
     if self.search_active:
       if self.route_busy:
         gui_label(rl.Rectangle(x + 32, list_y + 10, w - 64, 60), self.route_message, 32, rl.Color(180, 220, 245, 255))
       else:
-        for h_item in self.search_results[:5]:
+        for h_item in self.search_results[:6]:
           self._route_items.append(h_item)
+      row_h = min(84, max(62, (avail_h - 40) / 5.0))
+      for idx, item in enumerate(self._route_items[:5]):
+        ry = list_y + idx * (row_h + 10)
+        if ry + row_h > y + h - 78:
+          break
+        row = rl.Rectangle(x + 24, ry, w - 48, row_h)
+        self.route_rows.append(row)
+        rl.draw_rectangle_rounded(row, 0.12, 10, rl.Color(36, 48, 62, 255))
+        name_txt = str(item.get('name', 'Destination'))[:40]
+        dist_km = item.get('distance_km')
+        far = isinstance(dist_km, (int, float)) and dist_km > 48.0  # >30 mi warning!
+        right_txt = f"{dist_km * 0.621371:.1f} mi" if isinstance(dist_km, (int, float)) else str(item.get('tag', ''))
+        sub_txt = str(item.get('label', ''))[:78]
+        gui_label(rl.Rectangle(row.x + 24, row.y + 6, row.width - 210, 40), name_txt, 30, rl.WHITE, font_weight=FontWeight.BOLD)
+        gui_label(rl.Rectangle(row.x + 24, row.y + 42, row.width - 48, 30), sub_txt, 22, rl.Color(175, 200, 220, 255))
+        if right_txt:
+          r_col = rl.Color(255, 165, 85, 255) if far else rl.Color(85, 215, 245, 255)
+          gui_label(rl.Rectangle(row.x + row.width - 190, row.y + 8, 166, 36), right_txt, 26, r_col, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
     else:
       for p in self._home_destinations():
         self._route_items.append(p)
-      for r in (self.et_cfg.get('recents') or [])[:3]:
-        if len(self._route_items) >= 5:
+      for r in (self.et_cfg.get('recents') or [])[:6]:
+        if len(self._route_items) >= 8:
           break
         if not any(abs(it['lat'] - r['lat']) < 1e-4 and abs(it['lon'] - r['lon']) < 1e-4 for it in self._route_items):
           self._route_items.append({'name': r['name'], 'label': r['label'], 'lat': r['lat'], 'lon': r['lon'], 'tag': 'RECENT'})
-
-    row_h = 92
-    for idx, item in enumerate(self._route_items[:5]):
-      ry = list_y + idx * (row_h + 12)
-      if ry + row_h > y + h - 76:
-        break
-      row = rl.Rectangle(x + 24, ry, w - 48, row_h)
-      self.route_rows.append(row)
-      rl.draw_rectangle_rounded(row, 0.12, 10, rl.Color(36, 48, 62, 255))
-      name_txt = str(item.get('name', 'Destination'))[:42]
-      dist_km = item.get('distance_km')
-      right_txt = f"{dist_km * 0.621371:.1f} mi" if isinstance(dist_km, (int, float)) else str(item.get('tag', ''))
-      sub_txt = str(item.get('label', ''))[:78]
-      gui_label(rl.Rectangle(row.x + 26, row.y + 8, row.width - 200, 44), name_txt, 34, rl.WHITE, font_weight=FontWeight.BOLD)
-      gui_label(rl.Rectangle(row.x + 26, row.y + 50, row.width - 52, 34), sub_txt, 24, rl.Color(175, 200, 220, 255))
-      if right_txt:
-        gui_label(rl.Rectangle(row.x + row.width - 180, row.y + 10, 154, 40), right_txt, 26, rl.Color(85, 215, 245, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
+      cols = 2
+      ggap = 12
+      tw = (w - 48 - ggap) / 2.0
+      rows_n = 4
+      th = min(98, max(68, (avail_h - ggap * (rows_n - 1)) / rows_n))
+      cur_dest = str(self.et_cfg.get('destination_text') or '').strip().lower()
+      for idx, item in enumerate(self._route_items[:8]):
+        col_i = idx % cols
+        row_i = idx // cols
+        tr_rect = rl.Rectangle(x + 24 + col_i * (tw + ggap), list_y + row_i * (th + ggap), tw, th)
+        if tr_rect.y + th > y + h - 76:
+          break
+        self.route_rows.append(tr_rect)
+        is_sel = bool(cur_dest and cur_dest == str(item.get('name', '')).strip().lower())
+        is_pre = (item.get('tag') == 'PRESET')
+        bg = rl.Color(20, 88, 72, 255) if is_sel else (rl.Color(30, 52, 74, 255) if is_pre else rl.Color(34, 44, 56, 255))
+        rl.draw_rectangle_rounded(tr_rect, 0.14, 10, bg)
+        gui_label(rl.Rectangle(tr_rect.x + 20, tr_rect.y + 8, tr_rect.width - 130, 42), str(item.get('name', 'Place'))[:24], 30, rl.WHITE, font_weight=FontWeight.BOLD)
+        gui_label(rl.Rectangle(tr_rect.x + tr_rect.width - 118, tr_rect.y + 12, 100, 32), str(item.get('tag', '')), 20, rl.Color(110, 235, 195, 255) if is_pre else rl.Color(165, 190, 215, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
+        gui_label(rl.Rectangle(tr_rect.x + 20, tr_rect.y + 46, tr_rect.width - 36, 30), str(item.get('label', ''))[:44], 20, rl.Color(180, 202, 222, 255))
 
     # Bottom status line (bright warning tint when destination fails to snap/route!)
     note_box = rl.Rectangle(x + 24, y + h - 72, w - 48, 60)

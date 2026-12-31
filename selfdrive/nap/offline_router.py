@@ -707,3 +707,73 @@ def route_offline(
     }
   finally:
     conn.close()
+
+
+POI_CATEGORY_TAGS = {
+  "gas_ev": ("poi:fuel", "poi:charging station"),
+  "food": ("poi:restaurant", "poi:fast food", "poi:cafe"),
+  "store": ("poi:supermarket", "poi:convenience", "poi:department store", "poi:hardware"),
+  "medical": ("poi:hospital", "poi:clinic", "poi:pharmacy"),
+  "school": ("poi:school",),
+}
+
+
+def search_by_category(
+  category: str,
+  near_lat: float,
+  near_lon: float,
+  *,
+  geocode_db: Path = DEFAULT_GEOCODE_DB,
+  limit: int = 8,
+  max_km: float = 80.0,
+) -> list:
+  """Return nearest offline Missouri POIs for a quick-chip category sorted by exact distance."""
+  tags = POI_CATEGORY_TAGS.get(str(category or "").strip().lower())
+  if not tags or not Path(geocode_db).is_file():
+    return []
+  if not (math.isfinite(near_lat) and math.isfinite(near_lon)):
+    return []
+  # ~1.0 deg lat ~= 111 km; bound box keeps SQLite scan instant (<5 ms)
+  dlat = max(0.25, max_km / 111.0)
+  dlon = max(0.25, max_km / max(20.0, 111.0 * abs(math.cos(math.radians(near_lat)))))
+  placeholders = ",".join("?" for _ in tags)
+  conn = sqlite3.connect(f"file:{geocode_db}?mode=ro", uri=True)
+  try:
+    rows = conn.execute(
+      f"""
+      SELECT label, ref, county, zip, highway, lat, lon
+      FROM streets
+      WHERE highway IN ({placeholders})
+        AND lat BETWEEN ? AND ?
+        AND lon BETWEEN ? AND ?
+      LIMIT 400
+      """,
+      (*tags, near_lat - dlat, near_lat + dlat, near_lon - dlon, near_lon + dlon),
+    ).fetchall()
+  except sqlite3.OperationalError:
+    return []
+  finally:
+    conn.close()
+  out = []
+  seen = set()
+  for label, ref, county, zcode, hw, lat, lon in rows:
+    dkm = _haversine_m(near_lat, near_lon, float(lat), float(lon)) / 1000.0
+    if dkm > max_km:
+      continue
+    key = (str(label).strip().lower(), round(float(lat), 3), round(float(lon), 3))
+    if key in seen:
+      continue
+    seen.add(key)
+    desc = ", ".join(p for p in (label, county, zcode) if p)
+    tag_short = str(hw).replace("poi:", "").upper()
+    out.append({
+      "name": str(label)[:42],
+      "label": desc or str(label),
+      "lat": float(lat),
+      "lon": float(lon),
+      "distance_km": round(dkm, 1),
+      "tag": tag_short,
+      "source": "offline_poi",
+    })
+  out.sort(key=lambda r: r["distance_km"])
+  return out[:limit]
