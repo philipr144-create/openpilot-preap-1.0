@@ -25,6 +25,7 @@ try:
     search_destinations as search_easy_trip_destinations,
     validate_route_offline as validate_easy_trip_route,
     save_preset as save_easy_trip_preset,
+    delete_preset as delete_easy_trip_preset,
   )
 except Exception:
   read_easy_trip_config = None
@@ -32,6 +33,7 @@ except Exception:
   record_easy_trip_recent = None
   search_easy_trip_destinations = None
   save_easy_trip_preset = None
+  delete_easy_trip_preset = None
 
 HEADER_HEIGHT = 80
 HEAD_BUTTON_FONT_SIZE = 40
@@ -100,6 +102,12 @@ class HomeLayout(Widget):
     self.route_error = False
     self._et_search_rect = rl.Rectangle(0, 0, 0, 0)
     self._et_save_here_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_qr_rect = rl.Rectangle(0, 0, 0, 0)
+    self._et_edit_favs_rect = rl.Rectangle(0, 0, 0, 0)
+    self._edit_favs = False
+    self._show_qr = False
+    self._qr_texture = None
+    self._qr_url = ''
     self._chip_rects = []  # list[(rl.Rectangle, chip_key)]
     self._active_chip = 'favs'
     self._save_here_coords = None
@@ -211,6 +219,15 @@ class HomeLayout(Widget):
     self._search_keyboard.set_title('Address, street, business, or ZIP')
     self._search_keyboard.set_text('')
     self._search_keyboard.set_callback(self._on_search_submit)
+    def _live_sugg(q):
+      lat, lon = self._current_gps_fix()
+      hits, _ = search_easy_trip_destinations(q, near_lat=lat, near_lon=lon, limit=3, allow_online=False)
+      return hits
+    def _pick_sugg(item):
+      gui_app.pop_widget()
+      self._start_route(item)
+    if hasattr(self._search_keyboard, 'set_suggestions'):
+      self._search_keyboard.set_suggestions(_live_sugg, _pick_sugg)
     gui_app.push_widget(self._search_keyboard)
 
   def _on_search_submit(self, result: DialogResult):
@@ -261,6 +278,41 @@ class HomeLayout(Widget):
       if isinstance(lv, (int, float)) and isinstance(nv, (int, float)):
         return float(lv), float(nv)
     return None, None
+
+
+  def _toggle_phone_qr(self):
+    self._show_qr = not self._show_qr
+    if not self._show_qr:
+      return
+    try:
+      import socket, qrcode
+      ip = '192.168.0.24'
+      try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+        s.close()
+      except Exception:
+        try:
+          ip = socket.gethostbyname(socket.gethostname())
+        except Exception:
+          pass
+      self._qr_url = f'http://{ip}:7070/pin'
+      img = qrcode.make(self._qr_url).resize((380, 380))
+      out = Path('/tmp/nap_pin_qr.png')
+      img.save(out)
+      if self._qr_texture is not None:
+        try:
+          rl.unload_texture(self._qr_texture)
+        except Exception:
+          pass
+      self._qr_texture = rl.load_texture(str(out))
+      self.route_error = False
+      self.route_message = f'Scan QR on phone -> {self._qr_url}'
+    except Exception as exc:
+      self._show_qr = False
+      self.route_error = True
+      self.route_message = f'QR error: {str(exc)[:48]}'
 
   def _open_save_here(self):
     if save_easy_trip_preset is None:
@@ -465,19 +517,36 @@ class HomeLayout(Widget):
         self.route_message = 'Destination cleared.'
       elif rl.check_collision_point_rec(mouse_pos, self._et_search_rect) and not self.route_busy:
         self._open_search_keyboard()
+      elif self._show_qr:
+        self._show_qr = False
+        self.route_message = ''
       elif rl.check_collision_point_rec(mouse_pos, self._et_save_here_rect) and not self.route_busy:
         self._open_save_here()
+      elif rl.check_collision_point_rec(mouse_pos, self._et_qr_rect) and not self.route_busy:
+        self._toggle_phone_qr()
+      elif rl.check_collision_point_rec(mouse_pos, self._et_edit_favs_rect) and not self.route_busy:
+        self._edit_favs = not self._edit_favs
+        self.route_error = False
+        self.route_message = 'Tap any PRESET tile to remove it.' if self._edit_favs else ''
       elif not self.route_busy:
         hit_chip = False
         for c_rect, c_key in self._chip_rects:
           if rl.check_collision_point_rec(mouse_pos, c_rect):
+            self._edit_favs = False
             self._activate_chip(c_key)
             hit_chip = True
             break
         if not hit_chip:
           for index, row in enumerate(self.route_rows):
             if rl.check_collision_point_rec(mouse_pos, row) and index < len(self._route_items):
-              self._start_route(self._route_items[index])
+              it = self._route_items[index]
+              if self._edit_favs and not self.search_active and it.get('tag') == 'PRESET' and delete_easy_trip_preset is not None:
+                delete_easy_trip_preset(str(it.get('name', '')))
+                self._load_routes()
+                self.route_error = False
+                self.route_message = f'Removed "{it.get("name", "")}" from Favorites.'
+              else:
+                self._start_route(it)
               break
 
   def _render_header(self):
@@ -576,15 +645,22 @@ class HomeLayout(Widget):
     self._render_pill(self._et_speed_rect, 'Speed: ON' if s_on else 'Speed: OFF', s_on, rl.Color(120, 92, 220, 255))
     self._render_pill(self._et_clear_rect, 'Clear', False, rl.Color(110, 52, 52, 255))
 
-    # Row 2: Search bar + 1-tap "+ Save Here" GPS pin button
+    # Row 2: Search bar + "+ Save Here" + "Phone QR" + "Edit"
     sy = by + bh + 16
-    save_w = 270
-    self._et_search_rect = rl.Rectangle(x + 24, sy, w - 48 - save_w - 14, 78)
-    self._et_save_here_rect = rl.Rectangle(x + 24 + self._et_search_rect.width + 14, sy, save_w, 78)
+    save_w, qr_w, ed_w, r2g = 210, 175, 130, 10
+    srch_w = w - 48 - save_w - qr_w - ed_w - r2g * 3
+    self._et_search_rect = rl.Rectangle(x + 24, sy, srch_w, 78)
+    self._et_save_here_rect = rl.Rectangle(x + 24 + srch_w + r2g, sy, save_w, 78)
+    self._et_qr_rect = rl.Rectangle(self._et_save_here_rect.x + save_w + r2g, sy, qr_w, 78)
+    self._et_edit_favs_rect = rl.Rectangle(self._et_qr_rect.x + qr_w + r2g, sy, ed_w, 78)
     rl.draw_rectangle_rounded(self._et_search_rect, 0.14, 10, rl.Color(30, 62, 92, 255))
-    gui_label(rl.Rectangle(x + 48, sy, self._et_search_rect.width - 48, 78), 'Search street, business, ZIP…', 32, rl.Color(210, 232, 248, 255), font_weight=FontWeight.BOLD)
+    gui_label(rl.Rectangle(x + 44, sy, srch_w - 44, 78), 'Search street, place, ZIP…', 30, rl.Color(210, 232, 248, 255), font_weight=FontWeight.BOLD)
     rl.draw_rectangle_rounded(self._et_save_here_rect, 0.14, 10, rl.Color(24, 138, 112, 255))
-    gui_label(self._et_save_here_rect, '+ Save Here', 30, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+    gui_label(self._et_save_here_rect, '+ Save Here', 26, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+    rl.draw_rectangle_rounded(self._et_qr_rect, 0.14, 10, rl.Color(62, 92, 168, 255) if self._show_qr else rl.Color(42, 66, 108, 255))
+    gui_label(self._et_qr_rect, 'Phone QR', 26, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+    rl.draw_rectangle_rounded(self._et_edit_favs_rect, 0.14, 10, rl.Color(168, 62, 54, 255) if self._edit_favs else rl.Color(44, 54, 68, 255))
+    gui_label(self._et_edit_favs_rect, 'Done' if self._edit_favs else 'Edit', 26, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
 
     # Row 3: Zero-typing Town & Category Quick-Chips (100% offline!)
     cy = sy + 92
@@ -654,10 +730,11 @@ class HomeLayout(Widget):
         self.route_rows.append(tr_rect)
         is_sel = bool(cur_dest and cur_dest == str(item.get('name', '')).strip().lower())
         is_pre = (item.get('tag') == 'PRESET')
-        bg = rl.Color(20, 88, 72, 255) if is_sel else (rl.Color(30, 52, 74, 255) if is_pre else rl.Color(34, 44, 56, 255))
+        bg = rl.Color(115, 38, 36, 255) if (self._edit_favs and is_pre) else (rl.Color(20, 88, 72, 255) if is_sel else (rl.Color(30, 52, 74, 255) if is_pre else rl.Color(34, 44, 56, 255)))
         rl.draw_rectangle_rounded(tr_rect, 0.14, 10, bg)
         gui_label(rl.Rectangle(tr_rect.x + 20, tr_rect.y + 8, tr_rect.width - 130, 42), str(item.get('name', 'Place'))[:24], 30, rl.WHITE, font_weight=FontWeight.BOLD)
-        gui_label(rl.Rectangle(tr_rect.x + tr_rect.width - 118, tr_rect.y + 12, 100, 32), str(item.get('tag', '')), 20, rl.Color(110, 235, 195, 255) if is_pre else rl.Color(165, 190, 215, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
+        _t_lbl = '× DEL' if (self._edit_favs and is_pre) else str(item.get('tag', ''))
+        gui_label(rl.Rectangle(tr_rect.x + tr_rect.width - 118, tr_rect.y + 12, 100, 32), _t_lbl, 20, rl.Color(255, 195, 185, 255) if (self._edit_favs and is_pre) else (rl.Color(110, 235, 195, 255) if is_pre else rl.Color(165, 190, 215, 255)), alignment=rl.GuiTextAlignment.TEXT_ALIGN_RIGHT)
         gui_label(rl.Rectangle(tr_rect.x + 20, tr_rect.y + 46, tr_rect.width - 36, 30), str(item.get('label', ''))[:44], 20, rl.Color(180, 202, 222, 255))
 
     # Bottom status line (bright warning tint when destination fails to snap/route!)
@@ -667,6 +744,17 @@ class HomeLayout(Widget):
     note_col = rl.Color(255, 225, 215, 255) if self.route_error else rl.Color(205, 240, 230, 255)
     gui_label(rl.Rectangle(note_box.x + 18, note_box.y, note_box.width - 36, note_box.height),
               self.route_message or self._et_summary_line(), 26, note_col)
+
+    if self._show_qr and self._qr_texture is not None:
+      rl.draw_rectangle_rounded(self.content_rect, 0.03, 12, rl.Color(8, 16, 26, 235))
+      qx = x + (w - 380) / 2.0
+      qy = y + 90
+      rl.draw_rectangle_rounded(rl.Rectangle(qx - 18, qy - 18, 416, 416), 0.08, 10, rl.WHITE)
+      rl.draw_texture(self._qr_texture, int(qx), int(qy), rl.WHITE)
+      gui_label(rl.Rectangle(x + 24, qy + 422, w - 48, 48), 'Scan with your phone to paste any Maps link or pin', 32, rl.WHITE, font_weight=FontWeight.BOLD, alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+      gui_label(rl.Rectangle(x + 24, qy + 474, w - 48, 40), self._qr_url, 28, rl.Color(95, 220, 255, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+      gui_label(rl.Rectangle(x + 24, qy + 528, w - 48, 36), '(Tap anywhere to close)', 24, rl.Color(175, 195, 215, 255), alignment=rl.GuiTextAlignment.TEXT_ALIGN_CENTER)
+
 
   def _render_left_column(self):
     rect = self.left_column_rect

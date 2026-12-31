@@ -476,6 +476,7 @@ def _astar(
   *,
   max_expansions: int = 60000,
   deadline: float = float("inf"),
+  heading_deg: Optional[float] = None,
 ) -> Optional[Tuple[List[int], List[_Edge]]]:
   glat, glon = nodes[goal]
   slat, slon = nodes[start]
@@ -505,7 +506,14 @@ def _astar(
     if expansions > max_expansions:
       return None
     for e in adj.get(u, ()):
-      ng = g + e.time_s
+      hdg_pen = 0.0
+      if u == start and heading_deg is not None and math.isfinite(heading_deg):
+        da = abs(_angle_diff_deg(heading_deg, e.bearing))
+        if da > 110.0:
+          hdg_pen = 35.0
+        elif da > 75.0:
+          hdg_pen = 12.0
+      ng = g + e.time_s + hdg_pen
       if ng < best_g.get(e.to_node, float("inf")):
         best_g[e.to_node] = ng
         came_from[e.to_node] = (u, e)
@@ -629,6 +637,7 @@ def route_offline(
   osm_db: Path = DEFAULT_OSM_DB,
   timeout_s: float = 4.0,
   max_expansions: int = 60000,
+  heading_deg: Optional[float] = None,
 ) -> dict:
   """Compute an offline OSRM-compatible driving route straight from `missouri.sqlite3`.
 
@@ -679,7 +688,7 @@ def route_offline(
     if sn is None or gn is None or sn[1] > 1500.0 or gn[1] > 1500.0:
       raise ValueError("Origin or destination not near any mapped offline road")
 
-    result = _astar(sn[0], gn[0], nodes, adj, max_expansions=max_expansions, deadline=deadline)
+    result = _astar(sn[0], gn[0], nodes, adj, max_expansions=max_expansions, deadline=deadline, heading_deg=heading_deg)
     if result is None and len(passes) > 1 and time.monotonic() < deadline:
       # Widen corridor with tertiary/unclassified roads once before giving up.
       dlat_c, dlon_c = _deg_pad(min(25.0, max(10.0, straight_km * 0.25)))
@@ -689,7 +698,7 @@ def route_offline(
         min(origin_lon, dest_lon) - dlon_c, max(origin_lon, dest_lon) + dlon_c,
         MID_HIGHWAYS, nodes, adj, seen_ways,
       )
-      result = _astar(sn[0], gn[0], nodes, adj, max_expansions=max_expansions, deadline=deadline)
+      result = _astar(sn[0], gn[0], nodes, adj, max_expansions=max_expansions, deadline=deadline, heading_deg=heading_deg)
 
     if result is None:
       raise ValueError("Offline router could not find a connected path within budget")

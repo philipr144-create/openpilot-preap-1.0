@@ -19,7 +19,7 @@ class CityTurnGates(unittest.TestCase):
     self.helper.params = N(get=lambda _: True)
     self.cs = N(vEgo=10*.44704, leftBlinker=True, rightBlinker=False,
                 steeringPressed=False, steeringTorque=0., leftBlindspot=False,
-                rightBlindspot=False, brakePressed=False, gearShifter='drive')
+                rightBlindspot=False, brakePressed=False, gearShifter='drive', canValid=True)
 
   def tick(self, direction=1, valid=True):
     self.now += .05

@@ -74,6 +74,14 @@ class Keyboard(Widget):
     self._password_mode = password_mode
     self._show_password_toggle = show_password_toggle
     self._callback = callback
+    # Strictly opt-in live autocomplete (defaults None -> zero impact on Wi-Fi/other callers).
+    self._suggestions_fn = None
+    self._on_suggestion_pick = None
+    self._suggestions = []
+    self._suggestion_rects = []
+    self._last_suggest_q = ""
+    self._last_suggest_t = 0.0
+    self._suggest_busy = False
 
     # Backspace key repeat tracking
     self._backspace_pressed: bool = False
@@ -127,6 +135,14 @@ class Keyboard(Widget):
   def set_callback(self, callback: Callable[[DialogResult], None] | None):
     self._callback = callback
 
+  def set_suggestions(self, suggestions_fn=None, on_pick=None):
+    self._suggestions_fn = suggestions_fn
+    self._on_suggestion_pick = on_pick
+    self._suggestions = []
+    self._suggestion_rects = []
+    self._last_suggest_q = ""
+    self._last_suggest_t = 0.0
+
   def _eye_button_callback(self):
     self._password_mode = not self._password_mode
 
@@ -170,11 +186,57 @@ class Keyboard(Widget):
           self._input_box.delete_char_before_cursor()
           self._backspace_last_repeat = current_time
 
+    # Optional live autocomplete strip (only rendered when suggestions_fn is attached).
+    extra_y = 0
+    self._suggestion_rects = []
+    if self._suggestions_fn is not None:
+      _q_now = str(self._input_box.text or "").strip()
+      _t_now = time.monotonic()
+      if len(_q_now) < 2:
+        self._suggestions = []
+        self._last_suggest_q = _q_now
+      elif _q_now != self._last_suggest_q and not self._suggest_busy and (_t_now - self._last_suggest_t) >= 0.18:
+        self._last_suggest_q = _q_now
+        self._last_suggest_t = _t_now
+        self._suggest_busy = True
+        import threading
+        def _fetch_s(_q=_q_now, _fn=self._suggestions_fn):
+          try:
+            _res = list(_fn(_q) or [])[:3]
+            if len(str(self._input_box.text or "").strip()) >= 2 and self._last_suggest_q == _q:
+              self._suggestions = _res
+          except Exception:
+            if self._last_suggest_q == _q:
+              self._suggestions = []
+          finally:
+            self._suggest_busy = False
+        threading.Thread(target=_fetch_s, name="kb-suggest", daemon=True).start()
+      if self._suggestions:
+        extra_y = 66
+        _n = len(self._suggestions)
+        _sg = 12
+        _sw = (rect.width - 50 - _sg * (_n - 1)) / _n
+        _sy = rect.y + 272
+        _mouse_p = rl.get_mouse_position() if rl.is_mouse_button_pressed(rl.MouseButton.MOUSE_BUTTON_LEFT) else None
+        for _si, _item in enumerate(self._suggestions):
+          _sr = rl.Rectangle(rect.x + 25 + _si * (_sw + _sg), _sy, _sw, 56)
+          self._suggestion_rects.append((_sr, _item))
+          rl.draw_rectangle_rounded(_sr, 0.22, 8, rl.Color(30, 86, 128, 255))
+          _lbl = str(_item.get("name", ""))[:22]
+          _dkm = _item.get("distance_km")
+          if isinstance(_dkm, (int, float)):
+            _lbl = f"{_lbl} ({_dkm * 0.621371:.0f}mi)"
+          _font_s = gui_app.font(FontWeight.BOLD)
+          rl.draw_text_ex(_font_s, _lbl, rl.Vector2(_sr.x + 14, _sr.y + 13), 26, 0, rl.WHITE)
+          if _mouse_p is not None and rl.check_collision_point_rec(_mouse_p, _sr) and self._on_suggestion_pick is not None:
+            self._on_suggestion_pick(_item)
+            return
+
     layout = KEYBOARD_LAYOUTS[self._layout_name]
 
     h_space, v_space = 15, 15
-    row_y_start = rect.y + 300  # Starting Y position for the first row
-    key_height = (rect.height - 300 - 3 * v_space) / 4
+    row_y_start = rect.y + 300 + extra_y  # Starting Y position for the first row
+    key_height = (rect.height - 300 - extra_y - 3 * v_space) / 4
     key_max_width = (rect.width - (len(layout[2]) - 1) * h_space) / len(layout[2])
 
     # Iterate over the rows of keys in the current layout

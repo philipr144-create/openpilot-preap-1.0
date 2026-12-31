@@ -421,6 +421,7 @@ def fetch_route_offline_first(
   timeout_s: float = HTTP_TIMEOUT_S,
   osm_db: Path = Path("/data/nap_maps/missouri.sqlite3"),
   geocode_db: Path = Path("/data/nap_maps/missouri_geocode.sqlite3"),
+  heading_deg: Optional[float] = None,
 ) -> Tuple[dict, float, float, str]:
   """Offline-first geocoding + routing from `missouri.sqlite3`, with online fallback.
 
@@ -447,7 +448,7 @@ def fetch_route_offline_first(
   if dest_lat is not None and dest_lon is not None and osm_db.is_file():
     try:
       from openpilot.selfdrive.nap.offline_router import route_offline
-      route = route_offline(origin_lat, origin_lon, dest_lat, dest_lon, osm_db=osm_db, timeout_s=4.0)
+      route = route_offline(origin_lat, origin_lon, dest_lat, dest_lon, osm_db=osm_db, timeout_s=4.0, heading_deg=heading_deg)
       return route, dest_lat, dest_lon, label
     except Exception:
       pass
@@ -730,12 +731,17 @@ class EasyTripBridge:
       self._route_error = ""
 
     o_lat, o_lon = float(fused_dr["lat"]), float(fused_dr["lon"])
+    _spd_h = float(fused_dr.get("speed_mps") or 0.0)
+    o_hdg = float(fused_dr["heading_deg"]) if (_spd_h >= 1.5 and isinstance(fused_dr.get("heading_deg"), (int, float)) and math.isfinite(fused_dr["heading_deg"])) else None
     d_text = str(cfg.get("destination_text") or "")
     d_lat, d_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
 
     def worker() -> None:
       try:
-        osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon)
+        try:
+          osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon, heading_deg=o_hdg)
+        except TypeError:
+          osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon)
         try:
           _atomic_write_json(
             self.route_cache_path,
@@ -980,16 +986,17 @@ class EasyTripBridge:
         src = "tesla-can" if "tesla" in raw_src else "gpsLocation"
         acc = fix.get("accuracy_m")
         delay = fix.get("position_delay_s")
-        fused = self.localizer.update_gnss(
-          mono=fix_mono,
-          lat=float(lat),
-          lon=float(lon),
-          bearing_deg=fix.get("bearing_deg"),
-          speed_mps=max(0.0, float(fix.get("speed", speed_mps))),
-          source=src,
-          accuracy_m=float(acc) if isinstance(acc, (int, float)) else None,
-          latency_s=float(delay) if isinstance(delay, (int, float)) else None,
-        )
+        if not (isinstance(acc, (int, float)) and math.isfinite(acc) and acc > 80.0):
+          fused = self.localizer.update_gnss(
+            mono=fix_mono,
+            lat=float(lat),
+            lon=float(lon),
+            bearing_deg=fix.get("bearing_deg"),
+            speed_mps=max(0.0, float(fix.get("speed", speed_mps))),
+            source=src,
+            accuracy_m=float(acc) if isinstance(acc, (int, float)) else None,
+            latency_s=float(delay) if isinstance(delay, (int, float)) else None,
+          )
     if not fused.valid or fused.lat is None or fused.lon is None:
       return None
     return {

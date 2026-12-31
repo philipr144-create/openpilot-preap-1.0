@@ -1021,6 +1021,7 @@ class ManualTurnCommit:
       entry_ok = (
         self.started is not None
         or self.directional_entry_evidence(model, sign, cs.vEgo)
+        or (nav_ok and isinstance(nav, dict) and life.get('phase') == 'TURN' and credible)
       )
 
       if credible and entry_ok:
@@ -1029,8 +1030,9 @@ class ManualTurnCommit:
         self.last_evidence = now
         self.evidence_frames += 1
         starting_from_stop = cs.vEgo <= self.STOP_RELEASE_SPEED
-        required_frames = self.STOP_EVIDENCE_FRAMES if starting_from_stop else 5
-        required_seconds = self.STOP_EVIDENCE_SECONDS if starting_from_stop else self.EVIDENCE_SECONDS
+        nav_active_turn = bool(nav_ok and isinstance(nav, dict) and life.get('phase') in ('TURN', 'EXIT'))
+        required_frames = (3 if nav_active_turn else (self.STOP_EVIDENCE_FRAMES if starting_from_stop else 5))
+        required_seconds = (0.15 if nav_active_turn else (self.STOP_EVIDENCE_SECONDS if starting_from_stop else self.EVIDENCE_SECONDS))
 
         if self.evidence_frames >= required_frames and now - self.evidence_since >= required_seconds:
           if self.started is None:
