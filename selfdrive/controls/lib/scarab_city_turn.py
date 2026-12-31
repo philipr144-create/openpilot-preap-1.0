@@ -15,8 +15,8 @@ ROLLING_ENTRY_SPEED_MPS = 28.0 * MPH
 APPROACH_ARM_SPEED_MPS = 40.0 * MPH
 MAX_CONTINUE_SPEED_MPS = 35.0 * MPH
 
-COMFORT_LAT_ACCEL = 1.9       # m/s^2 target lateral accel through turn
-TOTAL_COMFORT_ACCEL = 2.4     # m/s^2 combined lat + long comfort ellipse
+COMFORT_LAT_ACCEL = 2.3       # m/s^2 target lateral accel through turn (avoid over-slowing)
+TOTAL_COMFORT_ACCEL = 2.8     # m/s^2 combined lat + long comfort ellipse
 MAX_TURN_DECEL = 2.2          # m/s^2 comfortable approach braking
 
 
@@ -337,7 +337,7 @@ class ScarabCityTurnIntent:
         lanes_open = len(probs) >= 3 and all(_finite(x) for x in probs[1:3]) and max(probs[1:3]) < 0.25
       except (AttributeError, TypeError, ValueError):
         lanes_open = False
-      allow_cue = (self.near_path_frames >= 1) or (lanes_open and speed <= 12.0 * MPH)
+      allow_cue = (self.near_path_frames >= 1) or (lanes_open and speed <= 20.0 * MPH)
       self.state = 'APPROACH'
       self.reason = 'SCARAB_CONDITIONING_AWAIT_PATH' if allow_cue else 'APPROACH_HOLD_IN_LANE'
       self.turn_locked = False
@@ -488,7 +488,7 @@ class ScarabCityTurnLongitudinal:
       self.speed_cap = min(raw_target, self.speed_cap + 1.4 * dt)
     lat_accel = v_ego * v_ego * abs_actual_k
     rem_accel = math.sqrt(max(0.0, TOTAL_COMFORT_ACCEL ** 2 - min(lat_accel, TOTAL_COMFORT_ACCEL) ** 2))
-    self.accel_upper = min(1.5, rem_accel) if abs_actual_k >= 0.008 else None
+    self.accel_upper = max(0.75, min(1.8, rem_accel)) if abs_actual_k >= 0.008 else None
     self.active = True
     return min(driver_cruise, self.speed_cap), self.accel_upper
 

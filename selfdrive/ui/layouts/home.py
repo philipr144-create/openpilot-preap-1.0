@@ -26,6 +26,7 @@ try:
     validate_route_offline as validate_easy_trip_route,
     save_preset as save_easy_trip_preset,
     delete_preset as delete_easy_trip_preset,
+    clear_destination as clear_easy_trip_destination,
   )
 except Exception:
   read_easy_trip_config = None
@@ -34,6 +35,7 @@ except Exception:
   search_easy_trip_destinations = None
   save_easy_trip_preset = None
   delete_easy_trip_preset = None
+  clear_easy_trip_destination = None
 
 HEADER_HEIGHT = 80
 HEAD_BUTTON_FONT_SIZE = 40
@@ -510,7 +512,15 @@ class HomeLayout(Widget):
         self.route_error = False
         self.route_message = 'Speed Assist ON (personality-tuned).' if new_s else 'Speed Assist OFF (normal cruise).'
       elif rl.check_collision_point_rec(mouse_pos, self._et_clear_rect) and write_easy_trip_config is not None:
-        self.et_cfg = write_easy_trip_config({'destination_text': '', 'destination_lat': None, 'destination_lon': None})
+        if clear_easy_trip_destination is not None:
+          self.et_cfg = clear_easy_trip_destination()
+        else:
+          self.et_cfg = write_easy_trip_config({'destination_text': '', 'destination_lat': None, 'destination_lon': None})
+        if isinstance(self.et_status, dict) and isinstance(self.et_status.get('easy_trip'), dict):
+          self.et_status['easy_trip']['active'] = False
+          self.et_status['easy_trip']['route_status'] = 'no_destination'
+          self.et_status['easy_trip']['destination'] = {'text': '', 'lat': None, 'lon': None, 'distance_m': None}
+          self.et_status['easy_trip']['hud_banner'] = 'Easy Trip Ready'
         self.search_active = False
         self.search_results = []
         self.route_error = False

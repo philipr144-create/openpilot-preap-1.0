@@ -183,7 +183,6 @@ class NavigationCityTurn:
         or not enabled or not model_valid or not cc.latActive or physical_direction!=0
         or not self.request.get('signal_verified') or not cs.canValid
         or cs.steeringPressed or getattr(cs,'steeringDisengage',False)
-        or cs.gasPressed or cs.brakePressed or getattr(cs,'brake',0.)>0.
         or not math.isfinite(cs.vEgo) or not .3<=cs.vEgo<=40*.44704
         or str(cs.gearShifter) not in ('drive','low','sport','eco')
         or (cs.leftBlindspot if self.direction==1 else cs.rightBlindspot)):

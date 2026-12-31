@@ -534,8 +534,16 @@ class EasyTripBridge:
     return ""
 
   def _release_nav_snapshot(self, now_mono: float, reason: str) -> None:
-    """Release `/dev/shm/nap_navigation_desire.json` ONLY if Easy Trip owns it."""
-    if not self._owns_nav_snapshot:
+    """Release `/dev/shm/nap_navigation_desire.json` if Easy Trip owns it OR disk holds an `et-*` snapshot."""
+    owns = self._owns_nav_snapshot
+    if not owns and self.nav_snapshot_path.is_file():
+      try:
+        cur = json.loads(self.nav_snapshot_path.read_text(encoding="utf-8"))
+        if isinstance(cur, dict) and str(cur.get("route_id") or "").startswith("et-"):
+          owns = True
+      except (OSError, ValueError, TypeError):
+        pass
+    if not owns:
       return
     self._owns_nav_snapshot = False
     try:
@@ -824,8 +832,11 @@ class EasyTripBridge:
       if self._cfg["mode"] == "intent"
       else EasyTripMode.ANNOUNCE_ONLY
     )
+    was_intent = (self.easy_trip.mode == EasyTripMode.INTENT_MODE)
     if self.easy_trip.mode != target_mode:
       self.easy_trip.set_mode(target_mode)
+    if (was_intent and target_mode != EasyTripMode.INTENT_MODE) or (was_enabled and not now_enabled):
+      self._release_nav_snapshot(time.monotonic(), "Easy Trip switched to shadow/off")
     if was_enabled and not now_enabled:
       # Complete revert back to normal mode!
       self.easy_trip.cancel_route()
@@ -1314,3 +1325,49 @@ def delete_preset(
   except (OSError, ValueError, TypeError):
     pass
   return data["presets"]
+
+def clear_destination(
+  *,
+  config_path: Path = DEFAULT_CONFIG_PATH,
+  route_cache_path: Path = DEFAULT_ROUTE_CACHE_PATH,
+  nav_snapshot_path: Path = DEFAULT_NAV_SNAPSHOT_PATH,
+) -> Dict[str, Any]:
+  """Clear destination, cached route, and any active Easy Trip nav/UI snapshot immediately."""
+  cfg = write_config(
+    {"destination_text": "", "destination_lat": None, "destination_lon": None},
+    path=config_path,
+  )
+  try:
+    route_cache_path.unlink(missing_ok=True)
+  except OSError:
+    pass
+  now_mono = time.monotonic()
+  try:
+    release = True
+    if nav_snapshot_path.is_file():
+      cur = json.loads(nav_snapshot_path.read_text(encoding="utf-8"))
+      if isinstance(cur, dict) and cur.get("route_id") and not str(cur.get("route_id")).startswith("et-"):
+        release = False
+    if release:
+      _atomic_write_json(
+        nav_snapshot_path,
+        {
+          "enabled": False,
+          "route_active": False,
+          "route_state": "inactive",
+          "received_mono": round(now_mono, 3),
+          "expires_mono": round(now_mono + 2.5, 3),
+          "pause_reason": "Destination cleared",
+        },
+      )
+  except (OSError, ValueError, TypeError):
+    pass
+  try:
+    _atomic_write_json(
+      Path("/dev/shm/nap_nav_ui_status.json"),
+      {"time": round(now_mono, 3), "state": "CLEARED", "route_visible": False},
+    )
+  except OSError:
+    pass
+  return cfg
+

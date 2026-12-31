@@ -1427,10 +1427,10 @@ class CityTurnIntent:
       # breaks the unconditioned-model deadlock where the neural path predicts
       # straight ahead until <= 18 mph, while keeping gentle < 1.0 m/s drifts gated.
       sustained_slowing = total_drop is not None and total_drop >= self.ROLLING_APPROACH_TOTAL_DROP
-      rolling_ready = (speed <= self.ROLLING_INTENT_START_SPEED and approach_held
-                       and (speed <= 18.0 * CV.MPH_TO_MS
-                            or sustained_slowing
-                            or self.obvious_future_corner(model, sign) and raw >= 0))
+      # Lateral turn entry is decoupled from driver gas/brake pedal usage:
+      # authorized rolling turns <= 25 mph must not deadlock waiting for a
+      # deceleration drop (or reset when the driver touches gas/brake).
+      rolling_ready = bool(authorized and speed <= self.ROLLING_INTENT_START_SPEED)
       # A classified full-stalk request is already authorized by the caller.
       # In coordinated mode, allow a bounded model-conditioning preview at
       # steady city speed. Requiring speed to fall first deadlocks against

@@ -58,8 +58,8 @@ class IntersectionEntryMonitor:
 
   WAIT_SPEED_MPS = 0.5
   CRAWL_SPEED_MPS = 5.0 * 0.44704
-  BOX_SLOW_SPEED_MPS = 12.0 * 0.44704
-  ROLLING_BEND_SPEED_MPS = 18.0 * 0.44704
+  BOX_SLOW_SPEED_MPS = 20.0 * 0.44704
+  ROLLING_BEND_SPEED_MPS = 25.0 * 0.44704
   DECEL_SPEED_MPS = 25.0 * 0.44704
   ENTRY_DWELL_FRAMES = 2
   ENTRY_DWELL_SECONDS = 0.045
@@ -115,10 +115,10 @@ class IntersectionEntryMonitor:
                   and obs.max_lane_prob < self.LANE_OPEN_MAX_PROB)
     if lanes_open and obs.speed_mps <= self.CRAWL_SPEED_MPS:
       return obs.signed_heading_deg >= -1.0
-    if (lanes_open and obs.decelerating and obs.speed_mps <= self.BOX_SLOW_SPEED_MPS
+    if (lanes_open and obs.speed_mps <= self.BOX_SLOW_SPEED_MPS
         and obs.signed_heading_deg >= 1.5):
       return True
-    if (obs.decelerating and obs.speed_mps <= self.ROLLING_BEND_SPEED_MPS
+    if (obs.speed_mps <= self.ROLLING_BEND_SPEED_MPS
         and obs.signed_heading_deg >= 6.0 and obs.signed_model_curvature >= -0.002):
       return True
     return False

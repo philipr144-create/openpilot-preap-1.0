@@ -28,10 +28,10 @@ SPEED_ENGINE_SNAPSHOT = "/dev/shm/nap_speed_engine.json"
 # Maneuver reference speeds (m/s) matching SpeedAdvisor / turn_context.
 REF_EXIT_MPS = 15.65        # ~35 mph
 REF_FORK_MPS = 20.10        # ~45 mph
-REF_TURN_MPS = 7.00         # ~15.7 mph
-REF_SHARP_TURN_MPS = 3.60   # ~8.0 mph
-REF_ROUNDABOUT_MPS = 3.60   # ~8.0 mph
-REF_END_ROAD_MPS = 5.00     # ~11.2 mph
+REF_TURN_MPS = 8.50         # ~19.0 mph (avoids over-slowing / inside-corner cutting)
+REF_SHARP_TURN_MPS = 4.90   # ~11.0 mph
+REF_ROUNDABOUT_MPS = 4.90   # ~11.0 mph
+REF_END_ROAD_MPS = 6.25     # ~14.0 mph
 REF_ARRIVE_MPS = 3.00       # ~6.7 mph
 
 # Extra acceleration boost for freeway on-ramps / merges (when no lead car).
@@ -45,9 +45,9 @@ PEDAL_REARM_DEBOUNCE_S = 0.25
 # Personality profiles indexed by LongitudinalPersonality raw enum:
 #   0 = aggressive, 1 = standard, 2 = relaxed
 PERSONALITY_PROFILES = {
-  0: {"name": "aggressive", "a_plan": 1.45, "a_coast": 1.00, "a_recover": 1.65, "buf_scale": 0.80},
-  1: {"name": "standard",   "a_plan": 1.15, "a_coast": 0.80, "a_recover": 1.25, "buf_scale": 1.00},
-  2: {"name": "relaxed",    "a_plan": 0.90, "a_coast": 0.65, "a_recover": 0.90, "buf_scale": 1.20},
+  0: {"name": "aggressive", "a_plan": 1.45, "a_coast": 1.00, "a_recover": 1.85, "buf_scale": 0.80},
+  1: {"name": "standard",   "a_plan": 1.15, "a_coast": 0.80, "a_recover": 1.45, "buf_scale": 1.00},
+  2: {"name": "relaxed",    "a_plan": 0.90, "a_coast": 0.65, "a_recover": 1.05, "buf_scale": 1.20},
 }
 
 

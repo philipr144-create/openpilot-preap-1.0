@@ -337,7 +337,7 @@ def main(demo=False):
     sm.update(0)
     DH.refresh_city_turns(time.monotonic())
 
-    coordination_active = False
+    coordination_active = bool(DH.manual_turns_enabled)
     DH.manual_entry.spatial_preview_enabled = coordination_active
     nav_desire.city_bridge.intent.spatial_preview_enabled = coordination_active
     driver_desire = DH.desire
@@ -349,7 +349,14 @@ def main(demo=False):
     # A tap already accepted by the model keeps ownership through its finish.
     tap_in_progress = (tap_model is not None and
                        (tap_model.phase in ('pending', 'active') or tap_model.signal_active))
-    tap_claimed_by_nav = nav_window and not tap_in_progress
+    # Allow driver half-stalk one-tap lane changes during Easy Trip exit/merge/approach
+    # windows (driver executes the shift since Pre-AP lacks blind-spot radar). Only hold
+    # off tap lane changes while a nav city turn is physically rotating the car.
+    nav_city_rotating = bool(
+      nav_desire.city_bridge.accepted()
+      and nav_desire.city_bridge.intent.physical_turn_started
+    )
+    tap_claimed_by_nav = nav_city_rotating and not tap_in_progress
     tap_handled = tap_model.update(sm['carState'], sm['carControl'], nav_inputs_valid,
                                    tap_claimed_by_nav, tap_lane_change_prob) if tap_model is not None else False
     tap_signal_active = tap_model.signal_active if tap_model is not None else False
@@ -388,7 +395,7 @@ def main(demo=False):
       time.monotonic())
     # Route presence is not active signal ownership. Reserve DesireHelper only
     # in a nav maneuver window, for an active nav request, or during rearm.
-    suppress_manual = tap_claimed_by_nav or nav_active or manual_rearm or nav_turn_blocked or nav_cleanup_guard > 0
+    suppress_manual = nav_window or nav_active or manual_rearm or nav_turn_blocked or nav_cleanup_guard > 0
     if not suppress_manual and not tap_handled:
       now = time.monotonic()
       DH.update(sm['carState'], sm['carControl'].latActive, tap_lane_change_prob,
