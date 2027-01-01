@@ -436,15 +436,22 @@ class HudRenderer(Widget):
     sig_on = bool((signal and signal.get('active') and signal.get('sent_recent'))
                   or (decision and decision.get('synthetic_indicator_request') in ('left', 'right')))
     self._nav_warn_amber = False
-    if sig_on and ex_phase == 'ANNOUNCE':
-      rem = max(0.0, 0.75 - float(ex_seq.get('signal_lead_s') or 0.0))
-      direction = 'CHECK CLEAR'
-      away = f'EXIT IN {rem:.2f}s'
-      detail = 'CHECK BLIND SPOT · 0.75s -> EXIT'
-      self._nav_warn_amber = True
-    elif sig_on and ex_phase == 'WAIT_ENTRY' and isinstance(decision, dict) and decision.get('exit_corridor_reason') == 'exit_blocked_not_in_exit_lane':
+    _ex_blk = isinstance(decision, dict) and decision.get('exit_corridor_reason') == 'exit_blocked_not_in_exit_lane'
+    if _ex_blk or (kind in ('off ramp', 'fork') and 250.0 <= distance <= 1000.0):
       direction = 'MOVE RIGHT'
-      detail = 'CHECK BLIND SPOT · ENTER RIGHT LANE'
+      detail = 'ONE-TAP RIGHT · CHECK BLIND SPOT'
+      self._nav_warn_amber = True
+    elif sig_on and ex_phase == 'CLEARANCE_CHECK':
+      crem = float(ex_seq.get('clearance_rem_s') or 0.0)
+      direction = 'CLEAR?'
+      away = f'EXIT IN {crem:.2f}s'
+      detail = 'EXTRA 0.75s CHECK · OVERRIDE CANCEL'
+      self._nav_warn_amber = True
+    elif sig_on and ex_phase == 'ANNOUNCE':
+      rem = max(0.0, 3.0 - float(ex_seq.get('signal_lead_s') or 0.0))
+      direction = 'CHECK CLEAR'
+      away = f'VERIFY {rem:.1f}s'
+      detail = 'CHECK BLIND SPOT · +0.75s EXIT HOLD'
       self._nav_warn_amber = True
     self._nav_view = (direction, away, title[:42], detail[:52])
 
@@ -1144,72 +1151,114 @@ class HudRenderer(Widget):
     self._update_nav_view()
     self._poll_easy_trip_hud()
 
-    # ONE unified consolidated information panel (no floating post-it cards).
-    left_x = rect.x + 44.0
-    left_w = max(620.0, pip_rect.x - left_x - 32.0)
-    panel_y = rect.y + 32.0
-    panel_h = 688.0
+    # FULL-SCREEN consolidated vehicle-status panel (maximizes comma 3X display + large readable fonts).
+    self.pip_camera_rect = rl.Rectangle(0, 0, 0, 0)
+    left_x = rect.x + 14.0
+    left_w = rect.width - 28.0
+    panel_y = rect.y + 14.0
+    panel_h = rect.height - 28.0
     panel = rl.Rectangle(left_x, panel_y, left_w, panel_h)
     self._intent_card_rect = panel
     self._info_card_rect = panel
-    rl.draw_rectangle_rounded(panel, 0.04, 12, rl.Color(16, 22, 30, 248))
-    rl.draw_rectangle_rounded_lines_ex(panel, 0.04, 12, 4, accent)
+    rl.draw_rectangle_rounded(panel, 0.025, 12, rl.Color(14, 20, 28, 250))
+    rl.draw_rectangle_rounded_lines_ex(panel, 0.025, 12, 5, accent)
 
-    # ── Band 1: Driving Intent + Mode/Owner Header ──
-    b1_h = 196.0
-    rl.draw_rectangle_rounded(rl.Rectangle(left_x + 16, panel_y + 18, 10, b1_h - 36), 0.8, 6, accent)
+    # ── Band 1 (24%): Driving Intent + Giant Speed / MAX / Exp + Back pill ──
+    b1_h = panel_h * 0.235
+    rl.draw_rectangle_rounded(rl.Rectangle(left_x + 16, panel_y + 18, 12, b1_h - 36), 0.8, 6, accent)
     title = ('TURN REQUESTED'
              if self._nav_view is not None and self._intent_source == 'NAVIGATION' and self._intent_kind == 'turn'
              else self._intent_title[:28])
-    # Inline EXP / CHILL + OWNER tags top-right inside Band 1
+
+    # Right cluster inside Band 1: EXP button, MAX, giant live speed, Mode/Owner tags
+    spd_txt = str(round(self.speed))
+    u_txt = tr("km/h") if ui_state.is_metric else tr("mph")
+    right_edge = left_x + left_w - 28.0
+    exp_sz = 128.0
+    exp_x = right_edge - exp_sz
+    exp_y = panel_y + 22.0
+    self._exp_button.render(rl.Rectangle(exp_x, exp_y, exp_sz, exp_sz))
+
+    # MAX set speed box
+    max_right = exp_x - 22.0
+    if self.is_cruise_available:
+      sw = 152.0
+      sh = 132.0
+      sx = max_right - sw
+      sy = panel_y + 20.0
+      s_rect = rl.Rectangle(sx, sy, sw, sh)
+      rl.draw_rectangle_rounded(s_rect, 0.26, 10, COLORS.BLACK_TRANSLUCENT)
+      rl.draw_rectangle_rounded_lines_ex(s_rect, 0.26, 10, 5, COLORS.BORDER_TRANSLUCENT)
+      max_color = COLORS.GREY
+      set_speed_color = COLORS.DARK_GREY
+      if self.is_cruise_set:
+        set_speed_color = COLORS.WHITE
+        if ui_state.status == UIStatus.ENGAGED: max_color = COLORS.ENGAGED
+        elif ui_state.status == UIStatus.DISENGAGED: max_color = COLORS.DISENGAGED
+        elif ui_state.status == UIStatus.OVERRIDE: max_color = COLORS.OVERRIDE
+      max_text = tr("MAX")
+      mw_m = measure_text_cached(self._font_semi_bold, max_text, 28).x
+      rl.draw_text_ex(self._font_semi_bold, max_text, rl.Vector2(sx + (sw - mw_m) / 2, sy + 14), 28, 0, max_color)
+      set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.set_speed))
+      stw = measure_text_cached(self._font_bold, set_speed_text, 64).x
+      rl.draw_text_ex(self._font_bold, set_speed_text, rl.Vector2(sx + (sw - stw) / 2, sy + 52), 64, 0, set_speed_color)
+      spd_right = sx - 28.0
+    else:
+      spd_right = max_right - 12.0
+
+    spd_sz = measure_text_cached(self._font_bold, spd_txt, 118)
+    u_sz = measure_text_cached(self._font_medium, u_txt, 34)
+    spd_x = spd_right - spd_sz.x
+    rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(spd_x, panel_y + 10), 118, 0, COLORS.WHITE)
+    rl.draw_text_ex(self._font_medium, u_txt, rl.Vector2(spd_right - u_sz.x, panel_y + 120), 34, 0, COLORS.WHITE_TRANSLUCENT)
+
+    # Mode + Owner tags on row below speed/exp inside Band 1
     m_txt = 'EXP' if self._pip_exp_mode else 'CHILL'
     m_col = rl.Color(255, 165, 60, 255) if self._pip_exp_mode else rl.Color(70, 220, 130, 255)
     o_txt = f'{self._pip_speed_owner}'[:12]
     o_col = rl.Color(80, 205, 255, 255) if self._pip_speed_owner != 'STOP' else rl.Color(255, 105, 95, 255)
-    mw_p = measure_text_cached(self._font_bold, m_txt, 22).x + 28
-    ow_p = measure_text_cached(self._font_bold, o_txt, 22).x + 28
-    tag_x = left_x + left_w - 26 - ow_p - 10 - mw_p
-    rl.draw_rectangle_rounded(rl.Rectangle(tag_x, panel_y + 22, mw_p, 36), 0.4, 8, rl.Color(m_col.r, m_col.g, m_col.b, 65))
-    rl.draw_text_ex(self._font_bold, m_txt, rl.Vector2(tag_x + 14, panel_y + 29), 22, 0, m_col)
-    rl.draw_rectangle_rounded(rl.Rectangle(tag_x + mw_p + 10, panel_y + 22, ow_p, 36), 0.4, 8, rl.Color(o_col.r, o_col.g, o_col.b, 65))
-    rl.draw_text_ex(self._font_bold, o_txt, rl.Vector2(tag_x + mw_p + 24, panel_y + 29), 22, 0, o_col)
+    mw_p = measure_text_cached(self._font_bold, m_txt, 28).x + 34
+    ow_p = measure_text_cached(self._font_bold, o_txt, 28).x + 34
+    tag_x = right_edge - ow_p - 12 - mw_p
+    rl.draw_rectangle_rounded(rl.Rectangle(tag_x, panel_y + 168, mw_p, 48), 0.35, 8, rl.Color(m_col.r, m_col.g, m_col.b, 65))
+    rl.draw_text_ex(self._font_bold, m_txt, rl.Vector2(tag_x + 17, panel_y + 178), 28, 0, m_col)
+    rl.draw_rectangle_rounded(rl.Rectangle(tag_x + mw_p + 12, panel_y + 168, ow_p, 48), 0.35, 8, rl.Color(o_col.r, o_col.g, o_col.b, 65))
+    rl.draw_text_ex(self._font_bold, o_txt, rl.Vector2(tag_x + mw_p + 29, panel_y + 178), 28, 0, o_col)
 
-    title_max_w = max(240.0, tag_x - (left_x + 42) - 16)
-    rl.draw_text_ex(self._font_bold, title, rl.Vector2(left_x + 42, panel_y + 18),
-                    self._fit_text(self._font_bold, title, 52, title_max_w), 0, accent)
+    title_max_w = max(360.0, spd_x - (left_x + 48) - 28)
+    rl.draw_text_ex(self._font_bold, title, rl.Vector2(left_x + 48, panel_y + 16),
+                    self._fit_text(self._font_bold, title, 76, title_max_w), 0, accent)
 
-    # Compact STEER / SPEED status chips
-    chip_y = panel_y + 84.0
-    chip_w = min(360.0, (left_w - 80.0) / 2.0)
+    chip_y = panel_y + 104.0
+    chip_w = min(460.0, (title_max_w - 20.0) / 2.0)
     steer_text = f'STEER: {getattr(self, "_intent_steer_label", "OFF")}'[:24]
     speed_text = f'SPEED: {getattr(self, "_intent_speed_label", "READY")}'[:24]
     steer_col = colors.get(getattr(self, '_intent_steer_kind', 'idle'), COLORS.WHITE)
     speed_col = colors.get(getattr(self, '_intent_speed_kind', 'idle'), COLORS.WHITE)
     for idx, (label, col) in enumerate(((steer_text, steer_col), (speed_text, speed_col))):
-      cx = left_x + 42.0 + idx * (chip_w + 16.0)
-      chip = rl.Rectangle(cx, chip_y, chip_w, 46.0)
+      cx = left_x + 48.0 + idx * (chip_w + 20.0)
+      chip = rl.Rectangle(cx, chip_y, chip_w, 60.0)
       rl.draw_rectangle_rounded(chip, 0.25, 8, rl.Color(col.r, col.g, col.b, 60))
-      rl.draw_rectangle_rounded_lines_ex(chip, 0.25, 8, 2, col)
-      fs = self._fit_text(self._font_semi_bold, label, 26, chip_w - 22)
+      rl.draw_rectangle_rounded_lines_ex(chip, 0.25, 8, 3, col)
+      fs = self._fit_text(self._font_semi_bold, label, 36, chip_w - 26)
       th = measure_text_cached(self._font_semi_bold, label, fs).y
-      rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(cx + 12, chip_y + (46.0 - th) / 2), fs, 0, col)
+      rl.draw_text_ex(self._font_semi_bold, label, rl.Vector2(cx + 14, chip_y + (60.0 - th) / 2), fs, 0, col)
 
-    # Source + intent detail line
-    det_y = panel_y + 144.0
+    det_y = panel_y + 178.0
     src_txt = self._intent_source[:18]
-    sw_box = measure_text_cached(self._font_semi_bold, src_txt, 22).x + 24
-    rl.draw_rectangle_rounded(rl.Rectangle(left_x + 42, det_y, sw_box, 34), 0.35, 8, rl.Color(accent.r, accent.g, accent.b, 85))
-    rl.draw_text_ex(self._font_semi_bold, src_txt, rl.Vector2(left_x + 54, det_y + 6), 22, 0, accent)
-    dx = left_x + 42 + sw_box + 14
-    rl.draw_text_ex(self._font_medium, self._intent_detail[:54], rl.Vector2(dx, det_y + 5),
-                    self._fit_text(self._font_medium, self._intent_detail[:54], 24, left_x + left_w - 24 - dx), 0, COLORS.GREY)
+    sw_box = measure_text_cached(self._font_semi_bold, src_txt, 28).x + 30
+    rl.draw_rectangle_rounded(rl.Rectangle(left_x + 48, det_y, sw_box, 42), 0.35, 8, rl.Color(accent.r, accent.g, accent.b, 85))
+    rl.draw_text_ex(self._font_semi_bold, src_txt, rl.Vector2(left_x + 63, det_y + 7), 28, 0, accent)
+    dx = left_x + 48 + sw_box + 18
+    rl.draw_text_ex(self._font_medium, self._intent_detail[:68], rl.Vector2(dx, det_y + 6),
+                    self._fit_text(self._font_medium, self._intent_detail[:68], 32, tag_x - dx - 20), 0, COLORS.GREY)
 
     # ── Hairline Divider 1 ──
     y2 = panel_y + b1_h
-    rl.draw_line_ex(rl.Vector2(left_x + 18, y2), rl.Vector2(left_x + left_w - 18, y2), 2, divider)
+    rl.draw_line_ex(rl.Vector2(left_x + 22, y2), rl.Vector2(left_x + left_w - 22, y2), 3, divider)
 
-    # ── Band 2: Integrated Navigation & Easy Trip Controls ──
-    b2_h = 152.0
+    # ── Band 2 (20%): Full-width Navigation & Easy Trip Controls ──
+    b2_h = panel_h * 0.205
     cfg = self._et_cfg or {}
     et_on = bool(cfg.get('enabled'))
     et_mode = 'INTENT' if cfg.get('mode') == 'intent' else 'SHADOW'
@@ -1231,68 +1280,73 @@ class HudRenderer(Widget):
       'RAMP BOOST' if se_state == 'ON_RAMP_BOOST' else
       'RECOVERING' if se_state == 'RECOVER_ACCEL' else ''
     )
-    nav_split_x = left_x + left_w * 0.68
+    nav_split_x = left_x + left_w * 0.72
+    _warn_amb = bool(getattr(self, '_nav_warn_amber', False))
+    _amb = rl.Color(255, 196, 42, 255)
+    if _warn_amb:
+      rl.draw_rectangle_rounded(rl.Rectangle(left_x + 12, y2 + 6, nav_split_x - left_x - 24, b2_h - 12), 0.08, 8, rl.Color(68, 42, 0, 210))
 
     if self._nav_view is not None:
       direction, away, n_title, n_detail = self._nav_view
-      dir_txt = ({'LEFT': '<  LEFT', 'RIGHT': 'RIGHT  >'}.get(direction, direction))[:12]
-      head_txt = f"{dir_txt}   {away[:14]}"
-      head_col = rl.Color(255, 190, 80, 255) if direction == 'NAV PAUSED' else COLORS.BTN_ACTIVE
-      sub1 = n_title[:46]
-      sub2 = (f"{se_tag} · {n_detail}" if se_tag else n_detail)[:56]
+      dir_txt = ({'LEFT': '<  LEFT', 'RIGHT': 'RIGHT  >'}.get(direction, direction))[:14]
+      head_txt = f"{dir_txt}   {away[:16]}"
+      head_col = _amb if (_warn_amb or direction == 'NAV PAUSED') else COLORS.BTN_ACTIVE
+      sub1 = n_title[:56]
+      sub2 = (f"{se_tag} · {n_detail}" if se_tag else n_detail)[:68]
     elif et_on:
       head_txt = f"EASY TRIP · {et_mode}"
       head_col = rl.Color(115, 250, 195, 255) if et_mode == 'INTENT' else rl.Color(135, 220, 255, 255)
       dist_txt = f" · {dist_m / 1609.34:.1f} mi" if isinstance(dist_m, (int, float)) and dist_m > 0 else ""
       sub1 = f"{dest or 'No destination selected'}{dist_txt}"
       _parts = [x for x in (se_tag, auth_reason, f"Route: {r_stat or 'ready'}", self._nav_map) if x]
-      sub2 = "  ·  ".join(_parts)[:64]
+      sub2 = "  ·  ".join(_parts)[:78]
     else:
       head_txt = "NAVIGATION & EASY TRIP"
       head_col = rl.Color(175, 190, 206, 255)
       sub1 = "Easy Trip is OFF — tap button on right to enable"
-      sub2 = "Pick destinations on the home EASY TRIP screen while parked"
+      sub2 = "Pick destinations on the home EASY TRIP screen"
 
-    rl.draw_text_ex(self._font_bold, head_txt, rl.Vector2(left_x + 28, y2 + 16),
-                    self._fit_text(self._font_bold, head_txt, 38, nav_split_x - left_x - 44), 0, head_col)
-    rl.draw_text_ex(self._font_semi_bold, sub1, rl.Vector2(left_x + 28, y2 + 68),
-                    self._fit_text(self._font_semi_bold, sub1, 26, nav_split_x - left_x - 44), 0, COLORS.WHITE)
-    rl.draw_text_ex(self._font_medium, sub2, rl.Vector2(left_x + 28, y2 + 106),
-                    self._fit_text(self._font_medium, sub2, 22, nav_split_x - left_x - 44), 0, COLORS.GREY)
+    rl.draw_text_ex(self._font_bold, head_txt, rl.Vector2(left_x + 36, y2 + 18),
+                    self._fit_text(self._font_bold, head_txt, 58, nav_split_x - left_x - 60), 0, head_col)
+    rl.draw_text_ex(self._font_semi_bold, sub1, rl.Vector2(left_x + 36, y2 + 92),
+                    self._fit_text(self._font_semi_bold, sub1, 38, nav_split_x - left_x - 60), 0, COLORS.WHITE)
+    rl.draw_text_ex(self._font_medium, sub2, rl.Vector2(left_x + 36, y2 + 144),
+                    self._fit_text(self._font_medium, sub2, 32, nav_split_x - left_x - 60), 0, _amb if _warn_amb else COLORS.GREY)
 
-    # Vertical hairline + 2 tappable inline Easy Trip controls
-    rl.draw_line_ex(rl.Vector2(nav_split_x, y2 + 16), rl.Vector2(nav_split_x, y2 + b2_h - 16), 2, divider)
-    btn_x = nav_split_x + 18
-    btn_w = left_x + left_w - btn_x - 22
-    self._et_mode_rect = rl.Rectangle(btn_x, y2 + 18, btn_w, 54)
-    self._et_voice_rect = rl.Rectangle(btn_x, y2 + 82, btn_w, 52)
-    m_bg = rl.Color(24, 152, 118, 230) if (et_on and et_mode == 'INTENT') else (rl.Color(30, 102, 158, 230) if et_on else rl.Color(42, 52, 66, 230))
-    v_bg = rl.Color(40, 128, 198, 230) if v_on else rl.Color(42, 52, 66, 230)
-    rl.draw_rectangle_rounded(self._et_mode_rect, 0.24, 8, m_bg)
-    rl.draw_rectangle_rounded(self._et_voice_rect, 0.24, 8, v_bg)
+    rl.draw_line_ex(rl.Vector2(nav_split_x, y2 + 18), rl.Vector2(nav_split_x, y2 + b2_h - 18), 3, divider)
+    btn_x = nav_split_x + 24
+    btn_w = left_x + left_w - btn_x - 28
+    bh = (b2_h - 52.0) / 2.0
+    self._et_mode_rect = rl.Rectangle(btn_x, y2 + 18, btn_w, bh)
+    self._et_voice_rect = rl.Rectangle(btn_x, y2 + 34 + bh, btn_w, bh)
+    m_bg = rl.Color(24, 152, 118, 240) if (et_on and et_mode == 'INTENT') else (rl.Color(30, 102, 158, 240) if et_on else rl.Color(42, 52, 66, 240))
+    v_bg = rl.Color(40, 128, 198, 240) if v_on else rl.Color(42, 52, 66, 240)
+    rl.draw_rectangle_rounded(self._et_mode_rect, 0.22, 8, m_bg)
+    rl.draw_rectangle_rounded(self._et_voice_rect, 0.22, 8, v_bg)
     m_btn_lbl = f"MODE: {et_mode}" if et_on else "EASY TRIP: OFF"
     v_btn_lbl = "VOICE: ON" if v_on else "VOICE: OFF"
     for _r, _t in ((self._et_mode_rect, m_btn_lbl), (self._et_voice_rect, v_btn_lbl)):
-      _fs = self._fit_text(self._font_bold, _t, 24, _r.width - 18)
+      _fs = self._fit_text(self._font_bold, _t, 36, _r.width - 24)
       _sz = measure_text_cached(self._font_bold, _t, _fs)
       rl.draw_text_ex(self._font_bold, _t, rl.Vector2(_r.x + (_r.width - _sz.x) / 2, _r.y + (_r.height - _sz.y) / 2), _fs, 0, rl.WHITE)
 
     # ── Hairline Divider 2 ──
     y3 = y2 + b2_h
-    rl.draw_line_ex(rl.Vector2(left_x + 18, y3), rl.Vector2(left_x + left_w - 18, y3), 2, divider)
+    rl.draw_line_ex(rl.Vector2(left_x + 22, y3), rl.Vector2(left_x + left_w - 22, y3), 3, divider)
 
-    # ── Band 3: Lane Confidence (left) + Steering Angle (right), borderless inside panel ──
-    b3_h = 192.0
-    lane_w = min(430.0, left_w * 0.39)
-    self._draw_pip_lane_card(rl.Rectangle(left_x + 8, y3 + 4, lane_w - 8, b3_h - 8), draw_frame=False)
-    rl.draw_line_ex(rl.Vector2(left_x + lane_w + 8, y3 + 16), rl.Vector2(left_x + lane_w + 8, y3 + b3_h - 16), 2, divider)
-    self._draw_pip_steer_card(rl.Rectangle(left_x + lane_w + 16, y3 + 4, left_w - lane_w - 24, b3_h - 8), draw_frame=False)
+    # ── Band 3 (29%): Large Lane Confidence + Steering Angle across full screen width ──
+    b3_h = panel_h * 0.295
+    lane_w = left_w * 0.42
+    self._draw_pip_lane_card(rl.Rectangle(left_x + 18, y3 + 10, lane_w - 24, b3_h - 20), draw_frame=False)
+    rl.draw_line_ex(rl.Vector2(left_x + lane_w, y3 + 20), rl.Vector2(left_x + lane_w, y3 + b3_h - 20), 3, divider)
+    self._draw_pip_steer_card(rl.Rectangle(left_x + lane_w + 18, y3 + 10, left_w - lane_w - 36, b3_h - 20), draw_frame=False)
 
     # ── Hairline Divider 3 ──
     y4 = y3 + b3_h
-    rl.draw_line_ex(rl.Vector2(left_x + 18, y4), rl.Vector2(left_x + left_w - 18, y4), 2, divider)
+    rl.draw_line_ex(rl.Vector2(left_x + 22, y4), rl.Vector2(left_x + left_w - 22, y4), 3, divider)
 
-    # ── Band 4: Speed/Accel metrics + Lead Gap Bar, borderless inside panel ──
+    # ── Band 4 (26.5%): Large Speed/Accel Metrics + Full-width Lead Gap Bar + Tap-to-Exit hint ──
+    b4_h = panel_y + panel_h - y4
     metrics = []
     unit = 'KM/H' if ui_state.is_metric else 'MPH'
     if self._intent_target is not None:
@@ -1308,54 +1362,14 @@ class HudRenderer(Widget):
       metrics.append('HOLDING SPEED')
     if self._intent_lead is not None and self._intent_source != 'LEAD':
       metrics.append(f'LEAD {self._intent_lead:.0f} FT')
-    met_txt = '   ·   '.join(metrics)[:68] if metrics else 'READY'
-    rl.draw_text_ex(self._font_semi_bold, met_txt, rl.Vector2(left_x + 28, y4 + 14),
-                    self._fit_text(self._font_semi_bold, met_txt, 26, left_w - 56), 0, COLORS.WHITE)
-    self._draw_pip_gap_card(rl.Rectangle(left_x + 6, y4 + 48, left_w - 12, 92.0), draw_frame=False)
+    met_txt = '   ·   '.join(metrics)[:80] if metrics else 'READY'
+    rl.draw_text_ex(self._font_bold, met_txt, rl.Vector2(left_x + 36, y4 + 18),
+                    self._fit_text(self._font_bold, met_txt, 44, left_w - 72), 0, COLORS.WHITE)
+    self._draw_pip_gap_card(rl.Rectangle(left_x + 20, y4 + 74, left_w - 40, max(100.0, b4_h - 134.0)), draw_frame=False)
 
-    # Hint pill on PiP camera window bottom edge.
-    pip_hint = 'TAP CAMERA OR PANEL FOR FULL VIEW'
-    phw = measure_text_cached(self._font_semi_bold, pip_hint, 20).x + 28
-    p_pill = rl.Rectangle(pip_rect.x + (pip_rect.width - phw) / 2, pip_rect.y + pip_rect.height - 46, phw, 34)
-    rl.draw_rectangle_rounded(p_pill, 0.45, 8, rl.Color(0, 0, 0, 195))
-    rl.draw_text_ex(self._font_semi_bold, pip_hint, rl.Vector2(p_pill.x + 14, p_pill.y + 7), 20, 0, COLORS.WHITE)
-
-    # Right column below PiP camera: clean big speed + MAX set speed + Exp button.
-    right_top = pip_rect.y + pip_rect.height + 40.0
-    spd_txt = str(round(self.speed))
-    spd_sz = measure_text_cached(self._font_bold, spd_txt, 150)
-    spd_cx = pip_rect.x + pip_rect.width * 0.28
-    rl.draw_text_ex(self._font_bold, spd_txt, rl.Vector2(spd_cx - spd_sz.x / 2, right_top), 150, 0, COLORS.WHITE)
-    u_txt = tr("km/h") if ui_state.is_metric else tr("mph")
-    u_sz = measure_text_cached(self._font_medium, u_txt, 44)
-    rl.draw_text_ex(self._font_medium, u_txt, rl.Vector2(spd_cx - u_sz.x / 2, right_top + 142), 44, 0, COLORS.WHITE_TRANSLUCENT)
-
-    if self.is_cruise_available:
-      sw = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
-      sx = pip_rect.x + pip_rect.width * 0.62 - sw / 2
-      sy = right_top + 8
-      s_rect = rl.Rectangle(sx, sy, sw, UI_CONFIG.set_speed_height)
-      rl.draw_rectangle_rounded(s_rect, 0.35, 10, COLORS.BLACK_TRANSLUCENT)
-      rl.draw_rectangle_rounded_lines_ex(s_rect, 0.35, 10, 6, COLORS.BORDER_TRANSLUCENT)
-      max_color = COLORS.GREY
-      set_speed_color = COLORS.DARK_GREY
-      if self.is_cruise_set:
-        set_speed_color = COLORS.WHITE
-        if ui_state.status == UIStatus.ENGAGED: max_color = COLORS.ENGAGED
-        elif ui_state.status == UIStatus.DISENGAGED: max_color = COLORS.DISENGAGED
-        elif ui_state.status == UIStatus.OVERRIDE: max_color = COLORS.OVERRIDE
-      max_text = tr("MAX")
-      mw = measure_text_cached(self._font_semi_bold, max_text, FONT_SIZES.max_speed).x
-      rl.draw_text_ex(self._font_semi_bold, max_text, rl.Vector2(sx + (sw - mw) / 2, sy + 27), FONT_SIZES.max_speed, 0, max_color)
-      set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.set_speed))
-      stw = measure_text_cached(self._font_bold, set_speed_text, FONT_SIZES.set_speed).x
-      rl.draw_text_ex(self._font_bold, set_speed_text, rl.Vector2(sx + (sw - stw) / 2, sy + 77), FONT_SIZES.set_speed, 0, set_speed_color)
-
-    button_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
-    button_y = rect.y + rect.height - UI_CONFIG.border_size - UI_CONFIG.button_size
-    self._exp_button.render(rl.Rectangle(button_x, button_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
-    self._draw_onscreen_controls(rect)
-    self._draw_engagement_stats(rect)
+    hint = 'TAP ANYWHERE TO RETURN TO FULL CAMERA VIEW'
+    h_sz = measure_text_cached(self._font_semi_bold, hint, 26)
+    rl.draw_text_ex(self._font_semi_bold, hint, rl.Vector2(left_x + (left_w - h_sz.x) / 2, panel_y + panel_h - 44), 26, 0, rl.Color(170, 192, 214, 230))
 
   def _render(self, rect: rl.Rectangle) -> None:
     self._handle_touch_input()

@@ -490,6 +490,7 @@ class EasyTripBridge:
     self._last_route_ambig: bool = True
     self._last_se_voice_seq: int = 0
     self._last_exit_blindspot_key = None
+    self._last_move_right_key = None
     self._speed_engine_info: Optional[dict] = None
     self._owns_nav_snapshot: bool = False
     self._route_lock = threading.Lock()
@@ -1234,10 +1235,26 @@ class EasyTripBridge:
     out["assistant_authority"] = auth
     # Guarantee audible blind-spot warning the instant the synthetic exit blinker activates
     # (in sync with the amber HUD 0.75 s clearance-check countdown; gated by voice toggle).
-    if (cfg.get("voice_intent_enabled") and cfg.get("mode") == "intent"
-        and auth.get("blinker_active") and str(auth.get("turn_phase") or "") == "ANNOUNCE"):
+    if cfg.get("voice_intent_enabled") and cfg.get("mode") == "intent" and status.get("step_type") in ("off ramp", "fork"):
       _ex_key = (str(status.get("route_id") or ""), str(status.get("step_maneuver_id") or ""))
-      if _ex_key != self._last_exit_blindspot_key and status.get("step_type") in ("off ramp", "fork"):
+      _ex_dist = float(status.get("distance_m") or 9999.0)
+      _not_right = False
+      try:
+        with open("/dev/shm/nap_navigation_decision.json", encoding="utf-8") as _df:
+          _dd = json.loads(_df.read(4097))
+        _not_right = isinstance(_dd, dict) and _dd.get("exit_corridor_reason") == "exit_blocked_not_in_exit_lane"
+      except (OSError, ValueError, TypeError):
+        pass
+      if (_not_right or (250.0 <= _ex_dist <= 1000.0)) and _ex_key != self._last_move_right_key:
+        self._last_move_right_key = _ex_key
+        self._voice_seq += 1
+        self._last_voice_prompt = "Move to the right lane when clear."
+        self._held_voice_prompt = "Move to the right lane when clear."
+        self._voice_hold_until = now_mono + 2.5
+        out["voice_prompt"] = self._held_voice_prompt
+        out["voice_prompt_seq"] = self._voice_seq
+      elif (auth.get("blinker_active") and str(auth.get("turn_phase") or "") in ("ANNOUNCE", "CLEARANCE_CHECK")
+            and _ex_key != self._last_exit_blindspot_key):
         self._last_exit_blindspot_key = _ex_key
         self._voice_seq += 1
         self._last_voice_prompt = "Driver, check blind spot."

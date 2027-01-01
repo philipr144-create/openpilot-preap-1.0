@@ -63,8 +63,8 @@ def resolve_nav_prompt_clip(prompt):
 
 NAV_MAP_SNAPSHOT = Path('/dev/shm/nap_map_context.json')
 CHIME_GAP = .45
-MIN_SPEECH_VOLUME = .30
-MAX_SPEECH_VOLUME = .85
+MIN_SPEECH_VOLUME = .85
+MAX_SPEECH_VOLUME = 1.00
 
 
 class SpokenAudio:

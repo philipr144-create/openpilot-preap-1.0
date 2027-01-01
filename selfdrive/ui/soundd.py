@@ -17,7 +17,7 @@ from openpilot.system.hardware import HARDWARE
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
-MIN_VOLUME = 0.1
+MIN_VOLUME = 0.55
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
@@ -118,13 +118,15 @@ class Soundd:
       MAX_VOLUME if getattr(self, "turn_assist_full_volume", False) and self.current_alert == AudibleAlert.promptRepeat
       else self.current_volume
     )
-    if self.current_alert in (AudibleAlert.engage, AudibleAlert.disengage):
-      volume = max(volume, 0.85)
+    volume = max(volume, 0.70)
+    if self.current_alert in (AudibleAlert.engage, AudibleAlert.disengage, AudibleAlert.prompt,
+                              AudibleAlert.promptRepeat, AudibleAlert.warningSoft, AudibleAlert.warningImmediate):
+      volume = max(volume, 0.92)
 
     ret *= volume
     if self.spoken is not None:
       self.spoken.render(ret, blocked=(self.current_alert != AudibleAlert.none or self.selfdrive_timeout_alert),
-                         ambient_volume=self.current_volume)
+                         ambient_volume=max(self.current_volume, 0.85))
     return ret
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:

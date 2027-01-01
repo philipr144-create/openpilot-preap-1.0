@@ -33,11 +33,13 @@ class ExitDecision:
   reason: str
   signal_lead_s: float = 0.
   evidence_frames: int = 0
+  clearance_rem_s: float = 0.
 
   def diagnostic(self):
     return {'version': 1, 'phase': self.phase, 'desire': self.desire,
             'reason': self.reason, 'signal_lead_s': round(self.signal_lead_s, 3),
-            'evidence_frames': self.evidence_frames}
+            'evidence_frames': self.evidence_frames,
+            'clearance_rem_s': round(self.clearance_rem_s, 3)}
 
 
 def finite(value):
@@ -47,7 +49,8 @@ def finite(value):
 class ExitSequence:
   # Candidate timing parameters, not road-validated or legal guarantees.
   # No entry is possible without a separate, validated scene provider.
-  SIGNAL_LEAD_S = 0.75  # 0.75 s clearance-check delay after blinker + visual/audio warning
+  SIGNAL_LEAD_S = 3.0   # Full 3.0 s blinker lead before exit corridor entry
+  CLEARANCE_DELAY_S = 0.75  # EXTRA 0.75 s clearance-check delay after lead + corridor qualify
   QUALIFY_S = .25
   QUALIFY_FRAMES = 5
   MAX_TICK_GAP_S = .15
@@ -66,6 +69,7 @@ class ExitSequence:
     self.evidence_frames = 0
     self.last_evidence_frame = None
     self.last_sensor_mono = None
+    self.clearance_since = None
     self.entered = False
     self.terminal = False
     self.terminal_phase = 'ABORTED'
@@ -75,6 +79,7 @@ class ExitSequence:
     self.evidence_frames = 0
     self.last_evidence_frame = None
     self.last_sensor_mono = None
+    self.clearance_since = None
 
   def withdraw(self):
     """A skipped/invalid adapter tick cannot preserve acquired permission."""
@@ -85,7 +90,9 @@ class ExitSequence:
 
   def _decision(self, phase, reason, now, desire='none'):
     lead = max(0., now-self.signal_since) if self.signal_since is not None and finite(now) else 0.
-    return ExitDecision(phase, desire, reason, lead, self.evidence_frames)
+    crem = (max(0., self.CLEARANCE_DELAY_S - (now - self.clearance_since))
+            if self.clearance_since is not None and finite(now) else 0.)
+    return ExitDecision(phase, desire, reason, lead, self.evidence_frames, crem)
 
   @staticmethod
   def _valid_evidence(evidence, key, direction, now, model_frame):
@@ -162,7 +169,9 @@ class ExitSequence:
       if self.entered:
         self.terminal = True
       return self._decision('DRIVER_OVERRIDE', 'Driver owns maneuver; withdraw exit desire', now)
-    lead_ready = (now - self.signal_since) >= self.SIGNAL_LEAD_S
+    if now - self.signal_since < self.SIGNAL_LEAD_S:
+      self._clear_evidence()
+      return self._decision('ANNOUNCE', 'Matching blinker active — 3.0s lead before exit', now)
     valid = self._valid_evidence(evidence, key, direction, now, model_frame)
     if valid and self.last_evidence_frame is not None:
       # Repeated frames do not earn dwell; changed/future timestamps cannot
@@ -174,8 +183,6 @@ class ExitSequence:
                     or evidence.sensor_mono > self.last_sensor_mono))
     if not valid:
       self._clear_evidence()
-      if not lead_ready and not self.entered:
-        return self._decision('ANNOUNCE', 'Check blind spot — 0.75s clearance delay', now)
       if self.entered:
         self.terminal = True
       return self._decision('WAIT_ENTRY' if not self.terminal else 'ABORTED',
@@ -186,10 +193,15 @@ class ExitSequence:
       self.evidence_frames += 1
       self.last_evidence_frame = evidence.model_frame
       self.last_sensor_mono = evidence.sensor_mono
-    if not lead_ready:
-      return self._decision('ANNOUNCE', 'Check blind spot — 0.75s clearance delay', now)
     if self.evidence_frames < self.QUALIFY_FRAMES or now-self.evidence_since < self.QUALIFY_S:
+      self.clearance_since = None
       return self._decision('WAIT_ENTRY', 'Qualifying continuous fresh corridor evidence', now)
+    # Extra 0.75 s clearance-check delay AFTER blinker lead + exit corridor qualify.
+    if not self.entered:
+      if self.clearance_since is None:
+        self.clearance_since = now
+      if now - self.clearance_since < self.CLEARANCE_DELAY_S:
+        return self._decision('CLEARANCE_CHECK', 'Extra 0.75s clearance check — override to cancel', now)
     phase = 'COMMIT' if self.entered else 'ENTER'
     self.entered = True
     return self._decision(phase, 'Signal lead and independent corridor checks qualified', now,
