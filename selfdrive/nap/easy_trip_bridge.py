@@ -190,12 +190,19 @@ def _project_onto_polyline(
   lat: float,
   lon: float,
   polyline: list,
+  prev_progress_m: Optional[float] = None,
 ) -> Optional[Tuple[float, float]]:
-  """Return `(route_progress_m, cross_track_m)` against `(lat, lon)` polyline."""
+  """Return `(route_progress_m, cross_track_m)` against `(lat, lon)` polyline.
+
+  When `prev_progress_m` is given, prefers a matching segment within [-40, +200] m
+  to avoid jumping across overlapping roads, loops, or parallel streets.
+  """
   if len(polyline) < 2:
     return None
   best_xt = float("inf")
   best_prog = 0.0
+  local_xt = float("inf")
+  local_prog = 0.0
   cum = 0.0
   cos_lat = math.cos(math.radians(lat))
   for i in range(len(polyline) - 1):
@@ -213,12 +220,19 @@ def _project_onto_polyline(
     else:
       t = max(0.0, min(1.0, -(ax * vx + ay * vy) / vv))
       xt = math.hypot(ax + t * vx, ay + t * vy)
+    prog = cum + t * seg_d
     if xt < best_xt:
       best_xt = xt
-      best_prog = cum + t * seg_d
+      best_prog = prog
+    if prev_progress_m is not None and (prev_progress_m - 40.0) <= prog <= (prev_progress_m + 200.0):
+      if xt < local_xt:
+        local_xt = xt
+        local_prog = prog
     cum += seg_d
   if not math.isfinite(best_xt):
     return None
+  if prev_progress_m is not None and math.isfinite(local_xt) and local_xt <= 35.0 and local_xt <= (best_xt + 15.0):
+    return local_prog, local_xt
   return best_prog, best_xt
 
 
@@ -501,6 +515,12 @@ class EasyTripBridge:
     self._route_error: str = ""
     self._route_polyline: list = []
     self._pending_route: Optional[Tuple[str, str, dict, float, float]] = None
+    self._last_route_prog_m: Optional[float] = None
+    self._in_turn_or_arrive: bool = False
+    self._route_fail_key: Optional[str] = None
+    self._route_fail_count: int = 0
+    self._route_retry_after_mono: float = -1e9
+    self._route_fail_origin: Optional[Tuple[float, float]] = None
     self.localizer = None
     self.easy_trip = None
     self.preflight: Dict[str, Any] = {}
@@ -529,10 +549,12 @@ class EasyTripBridge:
   def _dest_key(self, cfg: Dict[str, Any]) -> str:
     text = (cfg.get("destination_text") or "").strip()
     lat, lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+    if text and lat is not None and lon is not None:
+      return f"{text}@{float(lat):.5f},{float(lon):.5f}"
     if text:
       return text
     if lat is not None and lon is not None:
-      return f"{lat:.5f},{lon:.5f}"
+      return f"{float(lat):.5f},{float(lon):.5f}"
     return ""
 
   def _release_nav_snapshot(self, now_mono: float, reason: str) -> None:
@@ -644,7 +666,9 @@ class EasyTripBridge:
     if proj_valid and not path_ambig:
       self._last_good_rm = {"heading_error_deg": hdg_err, "distance_m": mt_err}
       self._last_good_rm_mono = now_mono
-    elif self._last_good_rm is not None and 0.0 <= (now_mono - self._last_good_rm_mono) <= 2.5 and raw_gps_age <= 2.5:
+    elif (self._last_good_rm is not None
+          and 0.0 <= (now_mono - self._last_good_rm_mono) <= (2.5 if self._in_turn_or_arrive else 1.2)
+          and raw_gps_age <= 2.5):
       proj_valid = True
       path_ambig = False
       hdg_err = self._last_good_rm["heading_error_deg"]
@@ -695,7 +719,14 @@ class EasyTripBridge:
       return False
     try:
       data = json.loads(self.route_cache_path.read_text(encoding="utf-8"))
-      if data.get("dest_key") == dest_key and isinstance(data.get("osrm_route"), dict):
+      _raw_dk = str(data.get("dest_key") or "")
+      _dk_base = dest_key.split("@", 1)[0]
+      _dk_match = (_raw_dk == dest_key) or (
+        "@" in dest_key and "@" not in _raw_dk and _raw_dk == _dk_base
+        and isinstance(data.get("dest_lat"), (int, float)) and isinstance(data.get("dest_lon"), (int, float))
+        and _haversine_m(float(data["dest_lat"]), float(data["dest_lon"]), float(dest_key.split("@", 1)[1].split(",")[0]), float(dest_key.split("@", 1)[1].split(",")[1])) <= 35.0
+      )
+      if _dk_match and isinstance(data.get("osrm_route"), dict):
         poly = _polyline_from_osrm(data["osrm_route"])
         # Reject stale cached routes from a different starting point (>250 m away!)
         if origin_lat is not None and origin_lon is not None and len(poly) >= 2:
@@ -707,8 +738,12 @@ class EasyTripBridge:
         label = str(data.get("label") or dest_key)[:60]
         self.easy_trip.start_osrm_route(route_id, label, data["osrm_route"])
         self._route_polyline = poly
+        self._last_route_prog_m = None
         self._active_dest_key = dest_key
         self._requested_dest_key = dest_key
+        self._route_fail_key = None
+        self._route_fail_count = 0
+        self._route_retry_after_mono = -1e9
         self._route_status = "cached_offline_ready"
         self._route_error = ""
         return True
@@ -724,14 +759,45 @@ class EasyTripBridge:
       if self._active_dest_key is not None or self.easy_trip.active_route is not None:
         self.easy_trip.cancel_route()
       self._route_polyline = []
+      self._last_route_prog_m = None
       self._active_dest_key = None
       self._requested_dest_key = None
+      self._route_fail_key = None
+      self._route_fail_count = 0
+      self._route_retry_after_mono = -1e9
+      self._route_fail_origin = None
       self._route_status = "no_destination"
       self._route_error = ""
       return
+    now_mono = time.monotonic()
+    # Immediately drop the old route whenever destination changes so stale turns
+    # can never fire toward the previous address if replacement routing fails.
+    if self._active_dest_key is not None and dest_key != self._active_dest_key:
+      self.easy_trip.cancel_route()
+      self._route_polyline = []
+      self._last_route_prog_m = None
+      self._active_dest_key = None
+      self._release_nav_snapshot(now_mono, "Destination changed; calculating new route")
+    if self._route_fail_key is not None and dest_key != self._route_fail_key:
+      self._route_fail_key = None
+      self._route_fail_count = 0
+      self._route_retry_after_mono = -1e9
+      self._route_fail_origin = None
     if not force:
-      if dest_key == self._active_dest_key or dest_key == self._requested_dest_key:
+      if dest_key == self._active_dest_key:
         return
+      if dest_key == self._requested_dest_key:
+        with self._route_lock:
+          _in_flight = self._fetching_route
+          _st = self._route_status
+        if _in_flight or _st != "route_error":
+          return
+        _moved_m = 0.0
+        if (fused_dr is not None and fused_dr.get("lat") is not None and fused_dr.get("lon") is not None
+            and self._route_fail_origin is not None):
+          _moved_m = _haversine_m(float(fused_dr["lat"]), float(fused_dr["lon"]), self._route_fail_origin[0], self._route_fail_origin[1])
+        if _moved_m < 50.0 and (self._route_fail_count >= 5 or now_mono < self._route_retry_after_mono):
+          return
       _o_lat = fused_dr.get('lat') if isinstance(fused_dr, dict) else None
       _o_lon = fused_dr.get('lon') if isinstance(fused_dr, dict) else None
       if self._load_cached_route(dest_key, _o_lat, _o_lon):
@@ -775,10 +841,22 @@ class EasyTripBridge:
           pass
         with self._route_lock:
           self._pending_route = (dest_key, label, osrm_route, r_lat, r_lon)
+          self._route_fail_key = None
+          self._route_fail_count = 0
+          self._route_retry_after_mono = -1e9
+          self._route_fail_origin = None
           self._route_status = "route_ready"
           self._route_error = ""
       except Exception as exc:
         with self._route_lock:
+          if self._route_fail_key == dest_key:
+            self._route_fail_count += 1
+          else:
+            self._route_fail_key = dest_key
+            self._route_fail_count = 1
+          _backoff = (5.0, 15.0, 30.0, 30.0, 30.0)[min(4, self._route_fail_count - 1)]
+          self._route_retry_after_mono = time.monotonic() + _backoff
+          self._route_fail_origin = (o_lat, o_lon)
           self._route_status = "route_error"
           self._route_error = str(exc)[:120]
       finally:
@@ -803,7 +881,12 @@ class EasyTripBridge:
       route_id = f"et-{abs(hash(dest_key)) % 100000}-{self._route_gen}"
       self.easy_trip.start_osrm_route(route_id, label, osrm_route)
       self._route_polyline = _polyline_from_osrm(osrm_route)
+      self._last_route_prog_m = None
       self._active_dest_key = dest_key
+      self._route_fail_key = None
+      self._route_fail_count = 0
+      self._route_retry_after_mono = -1e9
+      self._route_fail_origin = None
       self._route_status = "active"
       self._route_error = ""
       if self._cfg.get("destination_lat") is None or self._cfg.get("destination_lon") is None:
@@ -850,8 +933,14 @@ class EasyTripBridge:
       # Complete revert back to normal mode!
       self.easy_trip.cancel_route()
       self._route_polyline = []
+      self._last_route_prog_m = None
+      self._in_turn_or_arrive = False
       self._active_dest_key = None
       self._requested_dest_key = None
+      self._route_fail_key = None
+      self._route_fail_count = 0
+      self._route_retry_after_mono = -1e9
+      self._route_fail_origin = None
       self._last_voice_prompt = ""
       self._held_voice_prompt = ""
       self._voice_hold_until = -1e9
@@ -1116,9 +1205,10 @@ class EasyTripBridge:
       prog_m = None
       on_route = True
       if self.easy_trip.active_route is not None and fused_dr is not None and len(self._route_polyline) >= 2:
-        proj = _project_onto_polyline(fused_dr["lat"], fused_dr["lon"], self._route_polyline)
+        proj = _project_onto_polyline(fused_dr["lat"], fused_dr["lon"], self._route_polyline, prev_progress_m=self._last_route_prog_m)
         if proj is not None:
           prog_m, route_xt = proj
+          self._last_route_prog_m = prog_m
           rm_xt = route_xt
           _sigma = float((fused_dr or {}).get("sigma_pos_m") or 10.0)
           _on_route_lim = max(35.0, min(55.0, _sigma * 2.5 + 15.0))
@@ -1144,6 +1234,7 @@ class EasyTripBridge:
             _in_turn_box = True
           elif _up_step.maneuver_type == "arrive" and _rem_d <= 200.0 and eff_speed < 8.0:
             _in_arrive_zone = True
+      self._in_turn_or_arrive = bool(_in_turn_box or _in_arrive_zone)
       _hdg_lim = 120.0 if _in_arrive_zone else (95.0 if _in_turn_box else 45.0)
       _route_ambig = not (on_route and (eff_speed < 2.0 or _eff_hdg <= _hdg_lim))
       self._last_route_ambig = _route_ambig

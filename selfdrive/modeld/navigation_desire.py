@@ -33,10 +33,17 @@ class NavigationTurnLatch:
     self.blocked = False
     self.quiet_since = None
 
-  def update(self, request_active, vehicle_blinker_active, now):
+  def update(self, request_active, vehicle_blinker_active, now, physical_direction=0):
     if self.previous_request and not request_active:
       self.blocked = True
     self.previous_request = request_active
+    # A real physical stalk input immediately clears post-nav suppression so manual
+    # turns aren't trapped while the blinker stays on. Synthetic reflections keep
+    # physical_direction == 0 and remain suppressed for 0.5 s of quiet.
+    if physical_direction in (1, 2) and not request_active:
+      self.blocked = False
+      self.quiet_since = None
+      return False
     if request_active or vehicle_blinker_active:
       self.quiet_since = None
     elif self.blocked:
@@ -248,11 +255,17 @@ class NavigationDesire:
       state = None
       reason = 'Disabled in NAP settings'
 
+    _veh_sig_dir = 1 if (cs.leftBlinker and not cs.rightBlinker) else (2 if (cs.rightBlinker and not cs.leftBlinker) else 0)
     self.decision = {'received_mono': now, 'desire': 'none', 'reason': reason,
                      'route_id': '', 'maneuver_id': '', 'confirmed': False,
                      'physical_signal': signal or 'none',
                      'tap_signal_active': bool(signal_owned_by_tap),
-                     'driver_steering_override': steering_override}
+                     'driver_steering_override': steering_override,
+                     'lat_active': lat_active,
+                     'driver_braking': bool(driver_braking(cs)),
+                     'physical_stalk_direction': int(physical_direction) if physical_direction in (0, 1, 2) else 0,
+                     'vehicle_signal_direction': _veh_sig_dir,
+                     'cancelled_maneuvers': [list(k) for k in list(self.cancelled_maneuvers)[-8:]]}
     current_maneuver_id = ''
     exit_sequence_used = False
 
@@ -331,25 +344,34 @@ class NavigationDesire:
                          maneuver_type=kind, modifier=modifier, distance_m=distance)
     # Manual steering cancels this route step, including an announced or
     # queued request. Releasing the wheel is not a new authorization.
+    _m_class = classify_route_maneuver(maneuver)
+    _is_exit_kind = _m_class in ('highway_exit', 'road_fork')
+    _exit_phase = getattr(self.exit_sequence, 'phase', 'IDLE')
+    _exit_executing = _exit_phase in ('ENTER', 'COMMIT')
+    # Separate passive exit readiness (10-300 m) from active signaling/maneuver execution:
+    # a manual lane-change tap or nudge to reach the right lane before the exit blinker
+    # starts must NOT cancel upcoming exit assistance!
     hard_takeover = (
       steering_override
       or (lat_disengaged and (cs.vEgo>.3 or self.city_bridge.intent.physical_turn_started))
       or bool(getattr(cs, 'steeringDisengage', False))
-      or signal_owned_by_tap
+      or (signal_owned_by_tap and not _is_exit_kind)
       or not self.owns_blinker
     )
 
     nav_step_active = (
-      self.confirmed
-      or self.started is not None
+      self.started is not None
       or self.indicator_request != 'none'
       or self.turn_guidance_started
       or self.city_bridge.accepted()
+      or (_is_exit_kind and _exit_executing)
+      or (self.confirmed and not _is_exit_kind)
     )
     if hard_takeover and nav_step_active:
       self.blocked = True
       self.signal_cancelled_key = key
       self.cancelled_maneuvers.add(key)
+      self.decision['cancelled_maneuvers'] = [list(k) for k in list(self.cancelled_maneuvers)[-8:]]
     if self.blocked:
       self.confirmed = False
       self.started = None

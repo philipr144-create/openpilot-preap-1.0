@@ -392,7 +392,7 @@ def main(demo=False):
     previous_nav_indicator = nav_indicator_active
     nav_turn_blocked = nav_turn_latch.update(
       nav_indicator_active, bool(sm['carState'].leftBlinker or sm['carState'].rightBlinker),
-      time.monotonic())
+      time.monotonic(), physical_direction=physical_direction)
     # Route presence is not active signal ownership. Reserve DesireHelper only
     # in a nav maneuver window, for an active nav request, or during rearm.
     suppress_manual = nav_city_rotating or nav_active or manual_rearm or nav_turn_blocked or nav_cleanup_guard > 0

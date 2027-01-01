@@ -1292,6 +1292,7 @@ class LongitudinalPlanner:
         mapped_stop_enabled=bool(self.nap_map_driving_assist and getattr(self, '_cached_mapped_stop', mapped_stop_setting_enabled())),
         consumed_stops=self.map_stop.consumed,
         city_turn_acquired=_ct_acq,
+        cancelled_maneuvers=turn_decision.get('cancelled_maneuvers') if isinstance(turn_decision, dict) else None,
       )
       if self._speed_engine_out.cap_mps is not None:
         v_cruise = min(v_cruise, self._speed_engine_out.cap_mps)

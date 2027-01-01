@@ -44,6 +44,20 @@ except Exception:
   record_easy_trip_recent = None
   search_easy_trip_destinations = None
 from openpilot.selfdrive.ui.onroad.vision_leads import read_enabled as read_vision_leads, write_enabled as write_vision_leads
+try:
+  from opendbc.car.tesla.preap.steering_override import (
+    read_takeover_config,
+    write_takeover_config,
+    LOW_MIN_NM as TAKEOVER_LOW_MIN,
+    LOW_MAX_NM as TAKEOVER_LOW_MAX,
+    HIGH_MIN_NM as TAKEOVER_HIGH_MIN,
+    HIGH_MAX_NM as TAKEOVER_HIGH_MAX,
+  )
+except Exception:
+  read_takeover_config = None
+  write_takeover_config = None
+  TAKEOVER_LOW_MIN, TAKEOVER_LOW_MAX = 2.0, 10.0
+  TAKEOVER_HIGH_MIN, TAKEOVER_HIGH_MAX = 2.0, 8.0
 from opendbc.car.tesla.preap.lead_closing_assist import (
   read_lead_closing_assist, write_lead_closing_assist,
   read_fast_lead_lift, write_fast_lead_lift,
@@ -266,6 +280,23 @@ class NAPLayout(Widget):
     )
     self._curve_comfort_buttons.action_item.set_enabled(True)
     self._all_items.append(self._curve_comfort_buttons)
+
+    if read_takeover_config is not None:
+      self._takeover_keyboard = Keyboard(max_text_size=10)
+      self._takeover_low_btn = button_item(
+        "Steer Takeover (<15 mph)",
+        self._get_takeover_low_text,
+        description="Torque threshold (Nm) to override steering below 15 mph (range 2.0–10.0, default 5.0). Lower = cancels more easily; higher = resists road/rack torque. Hands-on level 3 always overrides.",
+        callback=lambda: self._on_takeover_click("low_speed_nm", "Low-Speed Takeover (<15 mph, Nm)", TAKEOVER_LOW_MIN, TAKEOVER_LOW_MAX),
+      )
+      self._all_items.append(self._takeover_low_btn)
+      self._takeover_high_btn = button_item(
+        "Steer Takeover (≥15 mph)",
+        self._get_takeover_high_text,
+        description="Torque threshold (Nm) to override steering at or above 15 mph (range 2.0–8.0, default 3.0). Applies live within 1 s. Hands-on level 3 always overrides.",
+        callback=lambda: self._on_takeover_click("high_speed_nm", "High-Speed Takeover (≥15 mph, Nm)", TAKEOVER_HIGH_MIN, TAKEOVER_HIGH_MAX),
+      )
+      self._all_items.append(self._takeover_high_btn)
 
     self._all_items.append(section_header_item("Engagement Statistics"))
     stats = ui_state.engagement_stats
@@ -819,6 +850,43 @@ class NAPLayout(Widget):
         record_easy_trip_recent(h["name"], h["label"], h["lat"], h["lon"])
         return
     write_easy_trip_config({"enabled": True, "destination_text": text})
+
+  def _get_takeover_low_text(self) -> str:
+    if read_takeover_config is None:
+      return "5.0 Nm"
+    return f"{read_takeover_config()['low_speed_nm']:.1f} Nm"
+
+  def _get_takeover_high_text(self) -> str:
+    if read_takeover_config is None:
+      return "3.0 Nm"
+    return f"{read_takeover_config()['high_speed_nm']:.1f} Nm"
+
+  def _on_takeover_click(self, key: str, title: str, lo: float, hi: float):
+    if read_takeover_config is None:
+      return
+    cur = read_takeover_config()[key]
+    self._takeover_active_key = key
+    self._takeover_active_bounds = (lo, hi)
+    self._takeover_keyboard.reset(min_text_size=1)
+    self._takeover_keyboard.set_title(f"{title} [{lo:.1f}–{hi:.1f}]")
+    self._takeover_keyboard.set_text(f"{cur:.1f}")
+    self._takeover_keyboard.set_callback(self._on_takeover_submit)
+    gui_app.push_widget(self._takeover_keyboard)
+
+  def _on_takeover_submit(self, result: DialogResult):
+    if result != DialogResult.CONFIRM or write_takeover_config is None:
+      return
+    try:
+      val = float((self._takeover_keyboard.text or "").strip())
+    except (TypeError, ValueError, AttributeError):
+      return
+    lo, hi = getattr(self, "_takeover_active_bounds", (2.0, 10.0))
+    key = getattr(self, "_takeover_active_key", "low_speed_nm")
+    val = max(lo, min(hi, val))
+    try:
+      write_takeover_config({key: val})
+    except OSError:
+      gui_app.push_widget(ConfirmDialog("Could not save steering takeover setting.", "OK"))
 
   def _on_easy_trip_clear_dest(self):
     if write_easy_trip_config is not None:

@@ -1591,6 +1591,32 @@ class NapMapD:
             if 0.01 <= _dt <= 1.0:
               _dyaw = (float(_rows[-1][2]) - float(_rows[-2][2]) + math.pi) % (2.0 * math.pi) - math.pi
               yaw_rate_cw = _dyaw / _dt
+      except Exception as _vm_exc:
+        if now_mono - getattr(self, "_last_vm_warn", -1e9) >= 10.0:
+          self._last_vm_warn = now_mono
+          try:
+            from openpilot.common.swaglog import cloudlog
+            cloudlog.warning("nap_mapd vehicle_motion read failed: %s", str(_vm_exc)[:160])
+          except Exception:
+            pass
+      _drv_lat = False
+      _drv_steer = False
+      _drv_brake = False
+      _drv_stalk = 0
+      _drv_sig = 0
+      try:
+        with open('/dev/shm/nap_navigation_decision.json', encoding='utf-8') as _df:
+          _raw_d = _df.read(4097)
+        if len(_raw_d) <= 4096:
+          _dec = json.loads(_raw_d)
+          if isinstance(_dec, dict) and isinstance(_dec.get("received_mono"), (int, float)) and 0.0 <= (now_mono - float(_dec["received_mono"])) <= 1.2:
+            _drv_lat = bool(_dec.get("lat_active", False))
+            _drv_steer = bool(_dec.get("driver_steering_override", False))
+            _drv_brake = bool(_dec.get("driver_braking", False))
+            _st = _dec.get("physical_stalk_direction", 0)
+            _sg = _dec.get("vehicle_signal_direction", 0)
+            _drv_stalk = int(_st) if _st in (0, 1, 2) else 0
+            _drv_sig = int(_sg) if _sg in (0, 1, 2) else 0
       except Exception:
         pass
       road_match_info = {
@@ -1609,12 +1635,23 @@ class NapMapD:
         yaw_rate_cw=yaw_rate_cw,
         road_match=road_match_info,
         events=events,
+        lat_active=_drv_lat,
+        steering_override=_drv_steer,
+        braking=_drv_brake,
+        physical_stalk_direction=_drv_stalk,
+        vehicle_signal_direction=_drv_sig,
       )
       if fused_dr is not None:
         payload["fused_dr"] = fused_dr
       payload["easy_trip"] = easy_trip
-    except Exception:
-      pass
+    except Exception as _et_exc:
+      if now_mono - getattr(self, "_last_et_warn", -1e9) >= 10.0:
+        self._last_et_warn = now_mono
+        try:
+          from openpilot.common.swaglog import cloudlog
+          cloudlog.warning("nap_mapd easy_trip update failed: %s", str(_et_exc)[:160])
+        except Exception:
+          pass
 
   def need_fetch(self, lat, lon):
     if self.cache is None:

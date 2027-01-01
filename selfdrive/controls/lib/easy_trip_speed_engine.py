@@ -205,6 +205,7 @@ class EasyTripSpeedEngine:
     mapped_stop_enabled: bool = True,
     consumed_stops: Any = (),
     city_turn_acquired: bool = False,
+    cancelled_maneuvers=None,
     publish: bool = True,
   ) -> SpeedEngineOutput:
     prof = self._profile(personality)
@@ -274,6 +275,16 @@ class EasyTripSpeedEngine:
       self._pedal_clear_since = None
 
     m_key = (str(valid_nav.get("route_id") or ""), str(valid_nav.get("maneuver_id") or ""))
+    _cancelled_set = {
+      (str(c[0]), str(c[1]))
+      for c in (cancelled_maneuvers or ())
+      if isinstance(c, (list, tuple)) and len(c) == 2
+    }
+    if m_key in _cancelled_set:
+      self._last_cap_mps = None
+      self._recover_cap_mps = None
+      self._last_maneuver_key = m_key
+      return _finish("CRUISE", None, None, False, False, None, None, "maneuver_cancelled")
     if self._last_maneuver_key is not None and m_key != self._last_maneuver_key and self._last_cap_mps is not None:
       # Maneuver cleared -> start personality-tuned quick recovery from last held speed!
       self._recover_cap_mps = max(v_ego, self._last_cap_mps)
