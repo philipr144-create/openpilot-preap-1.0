@@ -1153,6 +1153,10 @@ class HudRenderer(Widget):
 
     # FULL-SCREEN consolidated vehicle-status panel (maximizes comma 3X display + large readable fonts).
     self.pip_camera_rect = rl.Rectangle(0, 0, 0, 0)
+    self._dist_minus_rect = rl.Rectangle(0, 0, 0, 0)
+    self._dist_plus_rect = rl.Rectangle(0, 0, 0, 0)
+    self._pers_minus_rect = rl.Rectangle(0, 0, 0, 0)
+    self._pers_plus_rect = rl.Rectangle(0, 0, 0, 0)
     left_x = rect.x + 14.0
     left_w = rect.width - 28.0
     panel_y = rect.y + 14.0
