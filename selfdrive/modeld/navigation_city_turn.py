@@ -63,7 +63,8 @@ class NavigationCityTurn:
           and not getattr(cs,'steeringDisengage',False)):
         if self._invalid_since is None:
           self._invalid_since=now
-        if 0<=now-self._invalid_since<=0.75:
+        _hold_lim = 2.0 if self.intent.physical_turn_started else 0.75
+        if 0<=now-self._invalid_since<=_hold_lim:
           hold_ind = self.direction if (self.request and self.request.get('signal_source')=='synthetic_feedback') else 0
           return self._result('none',hold_ind,'NAVIGATION_SOURCE_HOLD')
       self._invalid_since=None
@@ -97,6 +98,10 @@ class NavigationCityTurn:
       self.intent.reset();self.key=key;self.direction=direction;self.kind=state['maneuver']['type'];self.handoff_started=None
       self.signal_lamp_mono=None
     if len(self.completed)>128:self.completed={self.key} if self.key in self.completed else set()
+    accepted=self.accepted()
+    if not keep and not accepted and not (-8.<=distance<=80.):
+      self.withdraw('OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
+      return self._result('none',0,'OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
     conflicting_lamp=(bool(cs.leftBlinker) and bool(cs.rightBlinker)
                       or direction==1 and bool(cs.rightBlinker)
                       or direction==2 and bool(cs.leftBlinker))
@@ -111,10 +116,6 @@ class NavigationCityTurn:
         or (cs.leftBlindspot if direction==1 else cs.rightBlindspot)):
       self.withdraw('NAVIGATION_OVERRIDE_OR_DISABLED')
       return self._result('none',0,'NAVIGATION_OVERRIDE_OR_DISABLED')
-    accepted=self.accepted()
-    if not keep and not (-8.<=distance<=80.):
-      self.withdraw('OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
-      return self._result('none',0,'OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
     token=hashlib.sha256(('|'.join((self.controller,*key))).encode()).hexdigest()[:32]
     lamp=bool(cs.leftBlinker)!=bool(cs.rightBlinker) and (direction==1)==bool(cs.leftBlinker)
     status=signal_status if isinstance(signal_status,dict) else {}

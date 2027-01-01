@@ -305,7 +305,8 @@ class NavigationDesire:
       if ((steering_override or lat_disengaged or getattr(cs, 'steeringDisengage', False)
            or signal is not None or signal_owned_by_tap)
           and self.key is not None and
-          (steering_override or self.confirmed or self.started is not None or self.indicator_request != 'none')):
+          (self.confirmed or self.started is not None or self.indicator_request != 'none'
+           or self.turn_guidance_started or self.city_bridge.accepted())):
         self.blocked = True
         self.signal_cancelled_key = self.key
         self.cancelled_maneuvers.add(self.key)
@@ -338,15 +339,14 @@ class NavigationDesire:
       or not self.owns_blinker
     )
 
-    if (
-      hard_takeover
-      and (
-        steering_override
-        or self.confirmed
-        or self.started is not None
-        or self.indicator_request != 'none'
-      )
-    ):
+    nav_step_active = (
+      self.confirmed
+      or self.started is not None
+      or self.indicator_request != 'none'
+      or self.turn_guidance_started
+      or self.city_bridge.accepted()
+    )
+    if hard_takeover and nav_step_active:
       self.blocked = True
       self.signal_cancelled_key = key
       self.cancelled_maneuvers.add(key)
@@ -388,8 +388,20 @@ class NavigationDesire:
       if kind in ('roundabout', 'rotary', 'roundabout turn'):
         return result('none', 'Roundabout speed assist active (~8 mph)')
       return result('none', 'Unsupported direction; no U-turn or sharp-turn automation')
+    _pos_q = state.get('position_quality') if isinstance(state.get('position_quality'), dict) else {}
+    _q_age = _pos_q.get('gps_age_s')
+    _q_mt = _pos_q.get('match_error_m')
+    active_turn_hold = (
+      self.city_bridge.accepted()
+      and self.city_bridge.intent.physical_turn_started
+      and not steering_override
+      and bool(cc.latActive)
+      and _pos_q.get('path_ambiguous') is False
+      and type(_q_age) in (int, float) and math.isfinite(_q_age) and 0 <= _q_age <= 1.5
+      and type(_q_mt) in (int, float) and math.isfinite(_q_mt) and 0 <= _q_mt <= 25.0
+    )
     if not reliable_position(state):
-      if (self.turn_guidance_started or self.confirmed) and speed < 1.0:
+      if ((self.turn_guidance_started or self.confirmed) and speed < 1.0) or active_turn_hold:
         pass
       else:
         self.reset_countdown(state)
@@ -403,7 +415,7 @@ class NavigationDesire:
                          source_gps_age_s=state.get('position_quality',{}).get('gps_age_s'),
                          decision_at_unix=time.time())
     if distance is None:
-      if (self.turn_guidance_started or self.confirmed) and speed < 1.0:
+      if ((self.turn_guidance_started or self.confirmed) and speed < 1.0) or active_turn_hold:
         distance = 0.0
       else:
         self.confirmed = False

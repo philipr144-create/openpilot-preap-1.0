@@ -589,6 +589,7 @@ class EasyTripBridge:
     status: Dict[str, Any],
     fused_dr: Optional[dict],
     road_match: Optional[dict],
+    dest_distance_m: Optional[float] = None,
   ) -> None:
     """Publish v4 nav snapshot matching `navigation_desire.read_navigation()`."""
     if not self._cfg["enabled"] or self._cfg["mode"] != "intent":
@@ -608,8 +609,14 @@ class EasyTripBridge:
     self._inactive_since_mono = None
     step_type = str(status.get("step_type") or "").strip()
     if not step_type or status.get("off_route"):
-      self._pause_nav_snapshot(now_mono, "Rerouting / waiting for route lock")
-      return
+      if (not status.get("off_route") and self.easy_trip.active_route.steps
+          and self.easy_trip.active_route.steps[-1].maneuver_type == "arrive"
+          and isinstance(dest_distance_m, (int, float)) and dest_distance_m <= 200.0):
+        step_type = "arrive"
+        status = dict(status, step_modifier="straight", distance_m=dest_distance_m, hud_banner="Arrive at destination")
+      else:
+        self._pause_nav_snapshot(now_mono, "Rerouting / waiting for route lock")
+        return
     rm = road_match or {}
     fdr = fused_dr or {}
     raw_dist = status.get("distance_m")
@@ -637,7 +644,7 @@ class EasyTripBridge:
     if proj_valid and not path_ambig:
       self._last_good_rm = {"heading_error_deg": hdg_err, "distance_m": mt_err}
       self._last_good_rm_mono = now_mono
-    elif self._last_good_rm is not None and 0.0 <= (now_mono - self._last_good_rm_mono) <= 2.0 and raw_gps_age <= 2.5:
+    elif self._last_good_rm is not None and 0.0 <= (now_mono - self._last_good_rm_mono) <= 2.5 and raw_gps_age <= 2.5:
       proj_valid = True
       path_ambig = False
       hdg_err = self._last_good_rm["heading_error_deg"]
@@ -1126,7 +1133,19 @@ class EasyTripBridge:
         # Car has not rolled: keep last valid heading error instead of standstill GPS jitter.
         _eff_hdg = self._last_moving_hdg_err
       # Ambiguity for Easy Trip is relative to Easy Trip's active route, NOT nap_mapd's 300 m ahead curve fork flag.
-      _route_ambig = not (on_route and (eff_speed < 2.0 or _eff_hdg <= 45.0))
+      # Allow normal cornering yaw inside an active turn box and driveway alignment near arrival.
+      _in_turn_box = False
+      _in_arrive_zone = False
+      if self.easy_trip.active_route is not None and prog_m is not None and on_route:
+        _up_step = self.easy_trip.active_route.upcoming_step(prog_m, self.easy_trip.sm.passed_step_ids)
+        if _up_step is not None:
+          _rem_d = _up_step.progress_m - prog_m
+          if _up_step.maneuver_type in ("turn", "end of road", "off ramp", "fork", "on ramp", "merge", "roundabout") and -12.0 <= _rem_d <= 30.0:
+            _in_turn_box = True
+          elif _up_step.maneuver_type == "arrive" and _rem_d <= 200.0 and eff_speed < 8.0:
+            _in_arrive_zone = True
+      _hdg_lim = 120.0 if _in_arrive_zone else (95.0 if _in_turn_box else 45.0)
+      _route_ambig = not (on_route and (eff_speed < 2.0 or _eff_hdg <= _hdg_lim))
       self._last_route_ambig = _route_ambig
       unified_hmm = {
         "valid": True,
@@ -1214,7 +1233,7 @@ class EasyTripBridge:
     else:
       self._off_route_since = None
 
-    self._publish_nav_snapshot(now_mono=now_mono, status=status, fused_dr=fused_dr, road_match=road_match)
+    self._publish_nav_snapshot(now_mono=now_mono, status=status, fused_dr=fused_dr, road_match=road_match, dest_distance_m=dest_distance_m)
 
     out = dict(status)
     out["schema"] = "nap_easy_trip_v1"

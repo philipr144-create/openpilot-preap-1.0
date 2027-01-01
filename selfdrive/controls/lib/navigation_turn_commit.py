@@ -130,10 +130,22 @@ class NavigationTurnCommit:
     self.unified_manual.active = self.unified_manual.direction_guard = False
     d = self.decision if isinstance(self.decision, dict) else {}
     nav_key = (d.get('route_id'), d.get('maneuver_id'))
+    nav_turn_obj = d.get('navigation_turn')
+    nav_owned = (
+      d.get('source') in ('navigation', 'navigation_city_turn')
+      or isinstance(nav_turn_obj, dict)
+      or d.get('synthetic_indicator_request') in ('left', 'right')
+    )
     if not hasattr(self, '_cancelled_navigation_keys'):
       self._cancelled_navigation_keys = set()
-    if all(isinstance(v, str) and v for v in nav_key):
-      if CS.steeringPressed or getattr(CS, 'steeringDisengage', False):
+    if nav_owned and all(isinstance(v, str) and v for v in nav_key):
+      nav_active = (
+        d.get('confirmed') is True
+        or d.get('desire') in ('turnLeft', 'turnRight', 'keepLeft', 'keepRight')
+        or d.get('synthetic_indicator_request') in ('left', 'right')
+        or (isinstance(nav_turn_obj, dict) and isinstance(nav_turn_obj.get('request'), dict))
+      )
+      if nav_active and (CS.steeringPressed or getattr(CS, 'steeringDisengage', False)):
         self._cancelled_navigation_keys.add(nav_key)
       if nav_key in self._cancelled_navigation_keys:
         self.manual.cancel()
