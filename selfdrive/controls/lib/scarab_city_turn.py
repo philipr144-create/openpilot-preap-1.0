@@ -82,7 +82,7 @@ def matching_near_path(model, sign):
     for a, b in zip(points, points[1:]):
       dx, dy = b[0] - a[0], b[1] - a[1]
       dist = math.hypot(b[0] - origin[0], b[1] - origin[1])
-      if dist > 12.0:
+      if dist > 24.0:
         break
       if dist >= 2.0 and math.hypot(dx, dy) >= 0.35:
         heading.append(sign * math.atan2(dy, dx))
@@ -337,7 +337,7 @@ class ScarabCityTurnIntent:
         lanes_open = len(probs) >= 3 and all(_finite(x) for x in probs[1:3]) and max(probs[1:3]) < 0.25
       except (AttributeError, TypeError, ValueError):
         lanes_open = False
-      allow_cue = (self.near_path_frames >= 1) or (lanes_open and speed <= 20.0 * MPH)
+      allow_cue = (self.near_path_frames >= 1) or (lanes_open and speed <= 22.0 * MPH)
       self.state = 'APPROACH'
       self.reason = 'SCARAB_CONDITIONING_AWAIT_PATH' if allow_cue else 'APPROACH_HOLD_IN_LANE'
       self.turn_locked = False
@@ -434,11 +434,13 @@ class ScarabCityTurnLongitudinal:
     self.accel_upper = None
     self.last_time = None
     self.reason = 'IDLE'
+    self.last_feasibility = None
 
   def update(self, *, enabled: bool, experimental_mode: bool, active_long: bool,
              model, v_ego: float, driver_cruise: float, left_blinker: bool,
              right_blinker: bool, actual_curvature: float, gas_pressed: bool,
-             brake_pressed: bool, now: float, turn_authorized=False, signal_direction=None):
+             brake_pressed: bool, now: float, turn_authorized=False, signal_direction=None,
+             steer_ratio=None, wheelbase=None, actual_steer_deg: float = 0.0):
     if (not enabled or experimental_mode or not active_long or gas_pressed or brake_pressed
         or not turn_authorized or not all(_finite(x) for x in (v_ego, driver_cruise, now, actual_curvature))
         or driver_cruise < 0.0 or v_ego < 0.0):
@@ -477,9 +479,23 @@ class ScarabCityTurnLongitudinal:
         self.reset()
         return None, None
     else:
-      # A minimum rolling speed cannot override a tighter curvature cap.
+      # Vehicle-aware Pre-AP feasibility: bound entry speed by lateral comfort
+      # AND EPAS angle/angle-rate limits before committing.
       raw_target = min(driver_cruise, math.sqrt(COMFORT_LAT_ACCEL / peak_k))
       self.reason = 'DYNAMIC_CORNER_SPEED'
+      try:
+        from openpilot.selfdrive.controls.lib.trajectory_feasibility import evaluate_trajectory_feasibility
+        feas = evaluate_trajectory_feasibility(
+          peak_k, v_ego, steer_ratio=steer_ratio, wheelbase=wheelbase,
+          actual_steer_deg=actual_steer_deg, comfort_lat_accel=COMFORT_LAT_ACCEL,
+        )
+        self.last_feasibility = feas
+        if feas.feasible_speed_mps is not None and feas.feasible_speed_mps < raw_target:
+          raw_target = feas.feasible_speed_mps
+          if feas.reason != 'OK':
+            self.reason = f'FEAS_{feas.reason}'
+      except Exception:
+        self.last_feasibility = None
     if self.speed_cap is None:
       self.speed_cap = min(driver_cruise, max(v_ego, raw_target))
     if raw_target < self.speed_cap:

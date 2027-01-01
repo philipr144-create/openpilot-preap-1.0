@@ -588,6 +588,9 @@ class LongitudinalPlanner:
     self._speed_engine_out = None
     self._se_cfg_checked = 0.0
     self._se_enabled = False
+    self._unified_turn_cap = None
+    self._turn_cap_owner = 'none'
+    self._raw_nav_cap = None
     # Faster post-curve/post-pause boost rebuild (all safety gates unchanged: lat<1.0, projLat<1.0, mAccel>=0, no lead/stop/dip).
     self.exp_autospeed = ExpAutospeed(min_req=-0.15, max_drop=0.60, speed_ramp_lo=-1.2, speed_ramp_span=1.7, max_boost=0.50, mean_filter_div=5.0, offset_rise_div=10.0)
     self._scarab_turn_cap = None
@@ -1157,13 +1160,20 @@ class LongitudinalPlanner:
         model_time=sm.logMonoTime['modelV2']/1e9, now=time.monotonic())
       road_speed_profile = None
       curve_binding = False
+      self._raw_nav_cap = None
       if self._is_preap and not reset_state:
-        if self.nap_navigation_maneuvers:
-          nav_cap = navigation_speed_cap(v_ego=v_ego, consumed_stops=self.map_stop.consumed,
-                                         acquired_request=acquired_navigation_request,
-                                         highway_exit_enabled=self.nap_highway_exit_assist)
-          if nav_cap is not None:
-            v_cruise = min(v_cruise, nav_cap)
+        _now_se_pre = time.monotonic()
+        if _now_se_pre - self._se_cfg_checked >= 0.5:
+          self._se_cfg_checked = _now_se_pre
+          try:
+            _et_c = read_snapshot('/data/nap_easy_trip_config.json')
+            self._se_enabled = bool(isinstance(_et_c, dict) and _et_c.get('enabled') is True and _et_c.get('speed_assist_enabled') is True)
+          except Exception:
+            self._se_enabled = False
+        if self.nap_navigation_maneuvers and not self._se_enabled:
+          self._raw_nav_cap = navigation_speed_cap(v_ego=v_ego, consumed_stops=self.map_stop.consumed,
+                                                   acquired_request=acquired_navigation_request,
+                                                   highway_exit_enabled=self.nap_highway_exit_assist)
         if self.nap_map_driving_assist or self.nap_anticipatory_speed_limits:
           mapped_curves = []
           if self.nap_map_driving_assist:
@@ -1258,9 +1268,9 @@ class LongitudinalPlanner:
         left_blinker=bool(cs.leftBlinker), right_blinker=bool(cs.rightBlinker),
         actual_curvature=float(sm['controlsState'].curvature),
         gas_pressed=bool(cs.gasPressed), brake_pressed=bool(cs.brakePressed or getattr(cs, 'brake', 0.0) > 0.0),
-        now=turn_now, turn_authorized=turn_valid, signal_direction=_nt_dir)
-      if turn_speed_cap is not None:
-        v_cruise = min(v_cruise, turn_speed_cap)
+        now=turn_now, turn_authorized=turn_valid, signal_direction=_nt_dir,
+        steer_ratio=float(self.CP.steerRatio), wheelbase=float(self.CP.wheelbase),
+        actual_steer_deg=float(getattr(cs, 'steeringAngleDeg', 0.0)))
       if scarab_turn_accel_upper is not None:
         accel_clip[1] = min(accel_clip[1], scarab_turn_accel_upper)
         accel_clip[0] = min(accel_clip[0], accel_clip[1])
@@ -1269,15 +1279,9 @@ class LongitudinalPlanner:
     if self._is_preap:
       _cs_se = sm['carState']
       _nav_se = read_snapshot(NAV_SNAPSHOT)
-      _ct_acq = bool(isinstance(turn_decision, dict) and turn_decision.get('navigation_turn') and turn_speed_cap is not None)
-      _now_se = time.monotonic()
-      if _now_se - self._se_cfg_checked >= 0.5:
-        self._se_cfg_checked = _now_se
-        try:
-          _et_c = read_snapshot('/data/nap_easy_trip_config.json')
-          self._se_enabled = bool(isinstance(_et_c, dict) and _et_c.get('enabled') is True and _et_c.get('speed_assist_enabled') is True)
-        except Exception:
-          self._se_enabled = False
+      # Single turn-speed owner: yield EasyTripSpeedEngine whenever scarab_city_turn_long
+      # owns an acquired turn ceiling (nav OR manual), eliminating stacked min() caps.
+      _ct_acq = bool(turn_speed_cap is not None)
       self._speed_engine_out = self.easy_trip_speed_engine.update(
         nav=_nav_se,
         now=time.monotonic(),
@@ -1294,8 +1298,39 @@ class LongitudinalPlanner:
         city_turn_acquired=_ct_acq,
         cancelled_maneuvers=turn_decision.get('cancelled_maneuvers') if isinstance(turn_decision, dict) else None,
       )
-      if self._speed_engine_out.cap_mps is not None:
-        v_cruise = min(v_cruise, self._speed_engine_out.cap_mps)
+      # Smooth single-owner handoff across nav_cap / easy_trip / scarab_city_turn.
+      _cand_cap = None
+      _cand_owner = 'none'
+      if turn_speed_cap is not None:
+        _cand_cap = float(turn_speed_cap)
+        _cand_owner = ('feasibility' if str(self.scarab_city_turn_long.reason).startswith('FEAS_') else 'scarab_city_turn')
+      elif self._speed_engine_out is not None and self._speed_engine_out.cap_mps is not None:
+        _cand_cap = float(self._speed_engine_out.cap_mps)
+        _cand_owner = 'easy_trip'
+      elif self._raw_nav_cap is not None and not reset_state:
+        _cand_cap = float(self._raw_nav_cap)
+        _cand_owner = 'nav_cap'
+      self._turn_cap_owner = _cand_owner
+      if reset_state or _cs_se.gasPressed or _cs_se.brakePressed or getattr(_cs_se, 'brake', 0.0) > 0.0:
+        self._unified_turn_cap = None
+      elif _cand_cap is not None:
+        if self._unified_turn_cap is None:
+          self._unified_turn_cap = min(float(driver_cruise_speed), max(float(v_ego), _cand_cap))
+        elif _cand_cap <= self._unified_turn_cap:
+          self._unified_turn_cap = max(_cand_cap, self._unified_turn_cap - 2.4 * self.dt)
+        else:
+          _p_idx = int(getattr(personality, 'raw', personality)) if personality is not None else 1
+          _rel = {0: 2.8, 1: 2.1, 2: 1.6}.get(_p_idx, 2.1)
+          self._unified_turn_cap = min(_cand_cap, self._unified_turn_cap + _rel * self.dt)
+        v_cruise = min(v_cruise, self._unified_turn_cap)
+      elif self._unified_turn_cap is not None:
+        _p_idx = int(getattr(personality, 'raw', personality)) if personality is not None else 1
+        _rel = {0: 2.8, 1: 2.1, 2: 1.6}.get(_p_idx, 2.1)
+        self._unified_turn_cap = min(float(driver_cruise_speed), self._unified_turn_cap + _rel * self.dt)
+        if self._unified_turn_cap >= float(driver_cruise_speed) - 0.25 or planning_has_lead:
+          self._unified_turn_cap = None
+        else:
+          v_cruise = min(v_cruise, self._unified_turn_cap)
       if (self._speed_engine_out.state == 'ON_RAMP_BOOST'
           and self._speed_engine_out.accel_upper is not None
           and not planning_has_lead
@@ -1531,10 +1566,10 @@ class LongitudinalPlanner:
       # re-applying the +0.50 m/s^3 ratchet on the next frame).
       self.prev_accel_clip = list(accel_clip)
       if self._frame % 20 == 0:
-        cloudlog.info('NAP Scarab long model=%.3f mpc=%.3f selected=%.3f output=%.3f capture=%d throttle=%d lead=%d stop=%d turn_cap=%s turn_a=%s driver_vc=%.2f eff_vc=%.2f map_cap=%s limit_cap=%s',
+        cloudlog.info('NAP Scarab long model=%.3f mpc=%.3f selected=%.3f output=%.3f capture=%d throttle=%d lead=%d stop=%d turn_cap=%s owner=%s turn_a=%s driver_vc=%.2f eff_vc=%.2f map_cap=%s limit_cap=%s',
                       output_a_target_e2e, output_a_target_mpc, self.handoff_request,
                       self.output_a_target, capture, self.propulsion_allowed, planning_has_lead, self.output_should_stop,
-                      self.scarab_city_turn_long.speed_cap, scarab_turn_accel_upper,
+                      self.scarab_city_turn_long.speed_cap, self._turn_cap_owner, scarab_turn_accel_upper,
                       driver_cruise_speed, v_cruise, map_cap, scarab_limit_cap)
       return
 

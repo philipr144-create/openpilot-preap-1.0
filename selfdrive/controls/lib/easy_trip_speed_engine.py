@@ -47,7 +47,7 @@ PEDAL_REARM_DEBOUNCE_S = 0.25
 PERSONALITY_PROFILES = {
   0: {"name": "aggressive", "a_plan": 1.45, "a_coast": 1.00, "a_recover": 1.85, "buf_scale": 0.80},
   1: {"name": "standard",   "a_plan": 1.15, "a_coast": 0.80, "a_recover": 1.45, "buf_scale": 1.00},
-  2: {"name": "relaxed",    "a_plan": 0.90, "a_coast": 0.65, "a_recover": 1.05, "buf_scale": 1.20},
+  2: {"name": "relaxed",    "a_plan": 1.00, "a_coast": 0.70, "a_recover": 1.35, "buf_scale": 1.10},
 }
 
 

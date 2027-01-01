@@ -68,7 +68,7 @@ class IntersectionEntryMonitor:
   APEX_HEADING_DEG = 35.0
   EXIT_HEADING_DEG = 20.0
   MIN_NAV_ENTRY_DISTANCE_M = -6.0
-  MAX_NAV_ENTRY_DISTANCE_M = 28.0
+  MAX_NAV_ENTRY_DISTANCE_M = 40.0
   ASSIST_MAX_GAP_S = 0.45
 
   def __init__(self):
