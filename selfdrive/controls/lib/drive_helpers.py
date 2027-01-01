@@ -29,7 +29,8 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
                    max_curvature_rate_override=None,
                    max_lateral_accel_bonus=0.0,
                    actuator_angle_envelope=False,
-                   allow_below_stock_rate=False) -> tuple[float, bool]:
+                   allow_below_stock_rate=False,
+                   calm_low_speed_cap=None) -> tuple[float, bool]:
   # Standard path applies curvature slew, acceleration and absolute limits.
   # Authorized angle-controlled city turns can delegate the acceleration
   # envelope to their mandatory downstream vehicle-model angle limiter.
@@ -39,7 +40,8 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll,
   stock_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)
 
   if max_curvature_rate_override is None:
-    max_curvature_rate = stock_curvature_rate
+    max_curvature_rate = (min(stock_curvature_rate, float(calm_low_speed_cap))
+                          if calm_low_speed_cap is not None else stock_curvature_rate)
   elif allow_below_stock_rate:
     max_curvature_rate = max(0.01, float(max_curvature_rate_override))
   else:

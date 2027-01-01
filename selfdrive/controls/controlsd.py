@@ -773,6 +773,7 @@ class Controls:
       max_lateral_accel_bonus=city_curve_bonus,
       actuator_angle_envelope=preap_low_speed_hw_envelope,
       allow_below_stock_rate=nap_allow_below_stock_rate,
+      calm_low_speed_cap=(0.12 if (not scarab and nap_turn_rate_override is None) else None),
     )
     lat_delay = self.sm["liveDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
