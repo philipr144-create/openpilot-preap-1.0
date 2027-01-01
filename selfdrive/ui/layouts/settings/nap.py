@@ -37,12 +37,14 @@ try:
     write_config as write_easy_trip_config,
     record_recent as record_easy_trip_recent,
     search_destinations as search_easy_trip_destinations,
+    clear_destination as clear_easy_trip_destination,
   )
 except Exception:
   read_easy_trip_config = None
   write_easy_trip_config = None
   record_easy_trip_recent = None
   search_easy_trip_destinations = None
+  clear_easy_trip_destination = None
 from openpilot.selfdrive.ui.onroad.vision_leads import read_enabled as read_vision_leads, write_enabled as write_vision_leads
 try:
   from opendbc.car.tesla.preap.steering_override import (
@@ -889,7 +891,9 @@ class NAPLayout(Widget):
       gui_app.push_widget(ConfirmDialog("Could not save steering takeover setting.", "OK"))
 
   def _on_easy_trip_clear_dest(self):
-    if write_easy_trip_config is not None:
+    if clear_easy_trip_destination is not None:
+      clear_easy_trip_destination()
+    elif write_easy_trip_config is not None:
       write_easy_trip_config({"destination_text": "", "destination_lat": None, "destination_lon": None})
 
   def _refresh_toggles(self):

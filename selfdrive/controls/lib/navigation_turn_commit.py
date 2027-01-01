@@ -131,9 +131,11 @@ class NavigationTurnCommit:
     d = self.decision if isinstance(self.decision, dict) else {}
     nav_key = (d.get('route_id'), d.get('maneuver_id'))
     nav_turn_obj = d.get('navigation_turn')
+    nav_req_obj = nav_turn_obj.get('request') if isinstance(nav_turn_obj, dict) else None
+    nav_has_request = isinstance(nav_req_obj, dict)
     nav_owned = (
       d.get('source') in ('navigation', 'navigation_city_turn')
-      or isinstance(nav_turn_obj, dict)
+      or nav_has_request
       or d.get('synthetic_indicator_request') in ('left', 'right')
     )
     if not hasattr(self, '_cancelled_navigation_keys'):
@@ -166,10 +168,11 @@ class NavigationTurnCommit:
 
     nav_turn=self.decision.get('navigation_turn') if isinstance(self.decision,dict) else None
     nav_request=nav_turn.get('request') if isinstance(nav_turn,dict) else None
-    identity=('navigation',nav_request.get('key') if isinstance(nav_request,dict) else None) if isinstance(nav_turn,dict) else ('driver',None)
+    nav_active_turn=(isinstance(nav_request,dict) or (isinstance(nav_turn,dict) and nav_turn.get('reason')=='NAVIGATION_SOURCE_HOLD'))
+    identity=('navigation',nav_request.get('key') if isinstance(nav_request,dict) else None) if nav_active_turn else ('driver',None)
     if identity!=getattr(self,'_city_identity',None):
       self.manual.reset();self.manual.blocked=False;self._city_identity=identity
-    if isinstance(nav_turn,dict):
+    if nav_active_turn:
       self.unified_manual.reset()
       # Navigation uses the same acquired-path executor, with explicit owner
       # validation below. It never pretends to be a physical driver request.

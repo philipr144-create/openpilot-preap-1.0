@@ -521,6 +521,7 @@ class EasyTripBridge:
     self._route_fail_count: int = 0
     self._route_retry_after_mono: float = -1e9
     self._route_fail_origin: Optional[Tuple[float, float]] = None
+    self._dest_epoch: int = 0
     self.localizer = None
     self.easy_trip = None
     self.preflight: Dict[str, Any] = {}
@@ -756,6 +757,7 @@ class EasyTripBridge:
       return
     dest_key = self._dest_key(cfg)
     if not dest_key:
+      self._dest_epoch += 1
       if self._active_dest_key is not None or self.easy_trip.active_route is not None:
         self.easy_trip.cancel_route()
       self._route_polyline = []
@@ -773,6 +775,7 @@ class EasyTripBridge:
     # Immediately drop the old route whenever destination changes so stale turns
     # can never fire toward the previous address if replacement routing fails.
     if self._active_dest_key is not None and dest_key != self._active_dest_key:
+      self._dest_epoch += 1
       self.easy_trip.cancel_route()
       self._route_polyline = []
       self._last_route_prog_m = None
@@ -818,6 +821,7 @@ class EasyTripBridge:
     o_hdg = float(fused_dr["heading_deg"]) if (_spd_h >= 1.5 and isinstance(fused_dr.get("heading_deg"), (int, float)) and math.isfinite(fused_dr["heading_deg"])) else None
     d_text = str(cfg.get("destination_text") or "")
     d_lat, d_lon = cfg.get("destination_lat"), cfg.get("destination_lon")
+    my_epoch = self._dest_epoch
 
     def worker() -> None:
       try:
@@ -825,6 +829,11 @@ class EasyTripBridge:
           osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon, heading_deg=o_hdg)
         except TypeError:
           osrm_route, r_lat, r_lon, label = self._route_fetcher(o_lat, o_lon, d_text, d_lat, d_lon)
+        # Never resurrect a stale route cache if destination was cleared or changed in flight!
+        cur_cfg = read_config(self.config_path)
+        cur_key = self._dest_key(cur_cfg)
+        if my_epoch != self._dest_epoch or not cur_cfg.get("enabled") or cur_key != dest_key:
+          return
         try:
           _atomic_write_json(
             self.route_cache_path,
@@ -840,6 +849,8 @@ class EasyTripBridge:
         except OSError:
           pass
         with self._route_lock:
+          if my_epoch != self._dest_epoch:
+            return
           self._pending_route = (dest_key, label, osrm_route, r_lat, r_lon)
           self._route_fail_key = None
           self._route_fail_count = 0
@@ -849,6 +860,8 @@ class EasyTripBridge:
           self._route_error = ""
       except Exception as exc:
         with self._route_lock:
+          if my_epoch != self._dest_epoch:
+            return
           if self._route_fail_key == dest_key:
             self._route_fail_count += 1
           else:
@@ -929,9 +942,11 @@ class EasyTripBridge:
       self.easy_trip.set_mode(target_mode)
     if (was_intent and target_mode != EasyTripMode.INTENT_MODE) or (was_enabled and not now_enabled):
       self._release_nav_snapshot(time.monotonic(), "Easy Trip switched to shadow/off")
-    if was_enabled and not now_enabled:
-      # Complete revert back to normal mode!
+    if (was_enabled and not now_enabled) or not self._dest_key(self._cfg):
+      # Complete revert back to normal mode or immediate clear when dest emptied!
+      self._dest_epoch += 1
       self.easy_trip.cancel_route()
+      self._release_nav_snapshot(time.monotonic(), "Destination cleared or Easy Trip disabled")
       self._route_polyline = []
       self._last_route_prog_m = None
       self._in_turn_or_arrive = False
@@ -1483,14 +1498,14 @@ def clear_destination(
     route_cache_path.unlink(missing_ok=True)
   except OSError:
     pass
+  if route_cache_path == DEFAULT_ROUTE_CACHE_PATH:
+    try:
+      Path("/data/nap_active_route.json").unlink(missing_ok=True)
+    except OSError:
+      pass
   now_mono = time.monotonic()
   try:
-    release = True
-    if nav_snapshot_path.is_file():
-      cur = json.loads(nav_snapshot_path.read_text(encoding="utf-8"))
-      if isinstance(cur, dict) and cur.get("route_id") and not str(cur.get("route_id")).startswith("et-"):
-        release = False
-    if release:
+    if True:
       _atomic_write_json(
         nav_snapshot_path,
         {

@@ -462,8 +462,11 @@ class NavigationDesire:
       outcome=self.city_bridge.step(state,distance,cs,cc,now=now,enabled=city_enabled,
         model=model,model_valid=model_inputs_valid,physical_direction=physical_direction,
         signal_status=status,actual_curvature=actual_curvature)
-      self.decision['navigation_turn']=outcome
       request=outcome.get('request')
+      if request is not None or outcome.get('reason') == 'NAVIGATION_SOURCE_HOLD':
+        self.decision['navigation_turn']=outcome
+      else:
+        self.decision.pop('navigation_turn', None)
       self.confirmed=request is not None
       if request is not None:
         self.decision.update(route_id=request['route_id'],maneuver_id=request['maneuver_id'],
