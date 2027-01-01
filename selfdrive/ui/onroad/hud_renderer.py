@@ -431,6 +431,21 @@ class HudRenderer(Widget):
       self._nav_map = ('Mapped stops off' if state == 'off' else
                        'Map lookup unavailable' if state in ('unavailable', 'partial') else
                        f'{count} mapped stops ahead' if state == 'ready' else 'Mapped stops: waiting for lookup')
+    ex_seq = decision.get('exit_sequence') if (isinstance(decision, dict) and isinstance(decision.get('exit_sequence'), dict)) else {}
+    ex_phase = str(ex_seq.get('phase') or '')
+    sig_on = bool((signal and signal.get('active') and signal.get('sent_recent'))
+                  or (decision and decision.get('synthetic_indicator_request') in ('left', 'right')))
+    self._nav_warn_amber = False
+    if sig_on and ex_phase == 'ANNOUNCE':
+      rem = max(0.0, 0.75 - float(ex_seq.get('signal_lead_s') or 0.0))
+      direction = 'CHECK CLEAR'
+      away = f'EXIT IN {rem:.2f}s'
+      detail = 'CHECK BLIND SPOT · 0.75s -> EXIT'
+      self._nav_warn_amber = True
+    elif sig_on and ex_phase == 'WAIT_ENTRY' and isinstance(decision, dict) and decision.get('exit_corridor_reason') == 'exit_blocked_not_in_exit_lane':
+      direction = 'MOVE RIGHT'
+      detail = 'CHECK BLIND SPOT · ENTER RIGHT LANE'
+      self._nav_warn_amber = True
     self._nav_view = (direction, away, title[:42], detail[:52])
 
   @staticmethod
@@ -559,10 +574,11 @@ class HudRenderer(Widget):
       height,
     )
 
-    rl.draw_rectangle_rounded(box, .12, 8, rl.Color(0, 0, 0, 220))
-    rl.draw_rectangle_rounded_lines_ex(
-      box, .12, 8, 5, COLORS.BTN_ACTIVE
-    )
+    _warn_amb = bool(getattr(self, '_nav_warn_amber', False))
+    _accent = rl.Color(255, 196, 42, 255) if _warn_amb else COLORS.BTN_ACTIVE
+    _bg = rl.Color(52, 32, 0, 235) if _warn_amb else rl.Color(0, 0, 0, 220)
+    rl.draw_rectangle_rounded(box, .12, 8, _bg)
+    rl.draw_rectangle_rounded_lines_ex(box, .12, 8, 6 if _warn_amb else 5, _accent)
 
     # Large direction and distance are the two glance-readable elements.
     rl.draw_text_ex(
@@ -576,7 +592,7 @@ class HudRenderer(Widget):
       self._font_bold,
       away[:20],
       rl.Vector2(box.x + 24, box.y + 62),
-      44, 0, COLORS.BTN_ACTIVE,
+      44, 0, _accent,
     )
 
     # Street/maneuver description.

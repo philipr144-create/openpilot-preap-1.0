@@ -47,7 +47,7 @@ def finite(value):
 class ExitSequence:
   # Candidate timing parameters, not road-validated or legal guarantees.
   # No entry is possible without a separate, validated scene provider.
-  SIGNAL_LEAD_S = 3.0
+  SIGNAL_LEAD_S = 0.75  # 0.75 s clearance-check delay after blinker + visual/audio warning
   QUALIFY_S = .25
   QUALIFY_FRAMES = 5
   MAX_TICK_GAP_S = .15
@@ -162,9 +162,7 @@ class ExitSequence:
       if self.entered:
         self.terminal = True
       return self._decision('DRIVER_OVERRIDE', 'Driver owns maneuver; withdraw exit desire', now)
-    if now-self.signal_since < self.SIGNAL_LEAD_S:
-      self._clear_evidence()
-      return self._decision('ANNOUNCE', 'Matching blinker must precede maneuver request', now)
+    lead_ready = (now - self.signal_since) >= self.SIGNAL_LEAD_S
     valid = self._valid_evidence(evidence, key, direction, now, model_frame)
     if valid and self.last_evidence_frame is not None:
       # Repeated frames do not earn dwell; changed/future timestamps cannot
@@ -176,6 +174,8 @@ class ExitSequence:
                     or evidence.sensor_mono > self.last_sensor_mono))
     if not valid:
       self._clear_evidence()
+      if not lead_ready and not self.entered:
+        return self._decision('ANNOUNCE', 'Check blind spot — 0.75s clearance delay', now)
       if self.entered:
         self.terminal = True
       return self._decision('WAIT_ENTRY' if not self.terminal else 'ABORTED',
@@ -186,6 +186,8 @@ class ExitSequence:
       self.evidence_frames += 1
       self.last_evidence_frame = evidence.model_frame
       self.last_sensor_mono = evidence.sensor_mono
+    if not lead_ready:
+      return self._decision('ANNOUNCE', 'Check blind spot — 0.75s clearance delay', now)
     if self.evidence_frames < self.QUALIFY_FRAMES or now-self.evidence_since < self.QUALIFY_S:
       return self._decision('WAIT_ENTRY', 'Qualifying continuous fresh corridor evidence', now)
     phase = 'COMMIT' if self.entered else 'ENTER'

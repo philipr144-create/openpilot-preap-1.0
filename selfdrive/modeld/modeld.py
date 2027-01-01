@@ -395,7 +395,7 @@ def main(demo=False):
       time.monotonic())
     # Route presence is not active signal ownership. Reserve DesireHelper only
     # in a nav maneuver window, for an active nav request, or during rearm.
-    suppress_manual = nav_window or nav_active or manual_rearm or nav_turn_blocked or nav_cleanup_guard > 0
+    suppress_manual = nav_city_rotating or nav_active or manual_rearm or nav_turn_blocked or nav_cleanup_guard > 0
     if not suppress_manual and not tap_handled:
       now = time.monotonic()
       DH.update(sm['carState'], sm['carControl'].latActive, tap_lane_change_prob,

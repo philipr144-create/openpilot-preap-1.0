@@ -489,6 +489,7 @@ class EasyTripBridge:
     self._last_moving_hdg_err: float = 0.0
     self._last_route_ambig: bool = True
     self._last_se_voice_seq: int = 0
+    self._last_exit_blindspot_key = None
     self._speed_engine_info: Optional[dict] = None
     self._owns_nav_snapshot: bool = False
     self._route_lock = threading.Lock()
@@ -1229,7 +1230,21 @@ class EasyTripBridge:
     }
     if self._speed_engine_info is not None:
       out["speed_engine"] = self._speed_engine_info
-    out["assistant_authority"] = self._build_assistant_authority(now_mono, cfg, status)
+    auth = self._build_assistant_authority(now_mono, cfg, status)
+    out["assistant_authority"] = auth
+    # Guarantee audible blind-spot warning the instant the synthetic exit blinker activates
+    # (in sync with the amber HUD 0.75 s clearance-check countdown; gated by voice toggle).
+    if (cfg.get("voice_intent_enabled") and cfg.get("mode") == "intent"
+        and auth.get("blinker_active") and str(auth.get("turn_phase") or "") == "ANNOUNCE"):
+      _ex_key = (str(status.get("route_id") or ""), str(status.get("step_maneuver_id") or ""))
+      if _ex_key != self._last_exit_blindspot_key and status.get("step_type") in ("off ramp", "fork"):
+        self._last_exit_blindspot_key = _ex_key
+        self._voice_seq += 1
+        self._last_voice_prompt = "Driver, check blind spot."
+        self._held_voice_prompt = "Driver, check blind spot."
+        self._voice_hold_until = now_mono + 2.5
+        out["voice_prompt"] = self._held_voice_prompt
+        out["voice_prompt_seq"] = self._voice_seq
     out["preflight"] = self.preflight
     return fused_dr, out
 
