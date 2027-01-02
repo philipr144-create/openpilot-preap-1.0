@@ -113,7 +113,7 @@ class CityTurnPlan:
     if intent.blocked and intent.phase!='COMPLETE':
       self.clear()
       return dict(empty,phase='ABORT',reason=intent.reason)
-    unified = owner == 'driver' and callable(getattr(intent,'execution_contract',None))
+    unified = owner in ('driver', 'navigation') and callable(getattr(intent,'execution_contract',None))
     if unified and self.identity is not None and self.identity != intent.maneuver_id:
       self.clear()
       return dict(empty,reason='OWNER_MANEUVER_CHANGED')

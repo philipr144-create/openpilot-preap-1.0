@@ -171,19 +171,23 @@ class NavigationTurnCommit:
     nav_active_turn=(isinstance(nav_request,dict) or (isinstance(nav_turn,dict) and nav_turn.get('reason')=='NAVIGATION_SOURCE_HOLD'))
     identity=('navigation',nav_request.get('key') if isinstance(nav_request,dict) else None) if nav_active_turn else ('driver',None)
     if identity!=getattr(self,'_city_identity',None):
-      self.manual.reset();self.manual.blocked=False;self._city_identity=identity
-    if nav_active_turn:
+      self.manual.reset();self.manual.blocked=False
       self.unified_manual.reset()
-      # Navigation uses the same acquired-path executor, with explicit owner
-      # validation below. It never pretends to be a physical driver request.
+      self._city_identity=identity
+    if nav_active_turn:
+      # Navigation executes through the exact same UnifiedTurnExecutor as
+      # standalone physical turns, with explicit owner=='navigation' validation
+      # and factory flasher dark-gap proof (never masquerading as driver).
+      self.manual.cancel()
       self.navigation_geometry.suspend()
       if not self.enabled:
-        self.manual.cancel()
+        self.unified_manual.reset()
         self.state='NAVIGATION OFF'
         return curvature
-      output=self.manual.update(curvature,CS,lat_active,self.decision,model,healthy,actual_curvature,now)
-      self.active=self.manual.active;self.state='NAV SHARED '+self.manual.state
-      self.side=self.manual.side;self.floor=self.manual.floor;self.output_curvature=output
+      output=self.unified_manual.update(curvature,CS,lat_active,self.decision,model,healthy,now,allow_navigation=True)
+      self.active=self.unified_manual.active;self.state='NAV '+self.unified_manual.state
+      self.side=self.unified_manual.side;self.floor=self.unified_manual.floor;self.output_curvature=output
+      self.driver_assisting=False;self.reacquire_start=None
       return output
 
     # Physical-stalk turns use a single published lifecycle. Never fall

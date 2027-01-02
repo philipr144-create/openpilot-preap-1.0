@@ -6,7 +6,9 @@ actuator limits. No CAN, engagement or longitudinal commands here.
 """
 import math
 
-from openpilot.selfdrive.controls.lib.turn_context import manual_turn_intent
+from openpilot.selfdrive.controls.lib.turn_context import (
+  manual_turn_intent, navigation_turn_intent, navigation_signal_matches,
+)
 from openpilot.selfdrive.controls.lib.city_turn_plan import paired_turn_plan
 
 MPH = .44704
@@ -411,7 +413,7 @@ class UnifiedTurnExecutor:
     self.state = 'UNIFIED OFF'
     self.revoked_identity = None
 
-  def update(self, curvature, cs, lat_active, decision, model, healthy, now):
+  def update(self, curvature, cs, lat_active, decision, model, healthy, now, *, allow_navigation=False):
     from openpilot.selfdrive.controls.lib.navigation_turn_commit import ManualTurnCommit
     self.active=self.direction_guard=False
     self.preview_heading_deg = 0.
@@ -419,12 +421,32 @@ class UnifiedTurnExecutor:
     self.floor=0.
     p=paired_turn_plan(decision,model,now)
     x=p.get('execution') if p is not None else None
+    owner=p.get('owner') if p is not None else None
+    nav_mode=bool(allow_navigation and owner=='navigation')
+    owner_ok=(owner=='driver') or nav_mode
     controller=x.get('controller') if isinstance(x,dict) else None
-    ident=(p.get('id'),p.get('direction'),controller) if (p and p.get('owner')=='driver'
+    ident=(p.get('id'),p.get('direction'),controller,owner) if (p and owner_ok
       and isinstance(controller,str) and 0<len(controller)<=128) else None
+    if ident is not None and nav_mode:
+      nav_turn=decision.get('navigation_turn') if isinstance(decision,dict) else None
+      nav_req=nav_turn.get('request') if isinstance(nav_turn,dict) else None
+      nav_life=nav_turn.get('lifecycle') if isinstance(nav_turn,dict) else None
+      owner_pair_ok=(isinstance(nav_req,dict) and isinstance(nav_life,dict)
+                     and p.get('owner_key')==nav_req.get('key')
+                     and nav_req.get('direction')==ident[1]
+                     and p.get('lateral_phase')==nav_life.get('phase'))
+      intent_ok=navigation_turn_intent(cs,decision,model,now)
+      signal_ok=bool(isinstance(nav_req,dict) and navigation_signal_matches(cs,nav_req,now))
+    elif ident is not None:
+      owner_pair_ok=(p.get('lateral_phase')==decision.get('manual_turn_phase')
+                     and p['direction']==decision.get('manual_turn_direction'))
+      intent_ok=manual_turn_intent(cs,decision,model,now)
+      signal_ok=(bool(cs.leftBlinker)!=bool(cs.rightBlinker)
+                 and (ident[1]==1)==bool(cs.leftBlinker))
+    else:
+      owner_pair_ok=intent_ok=signal_ok=False
     valid=(ident is not None and isinstance(x,dict) and type(x.get('version')) is int and x['version']==1
-           and p.get('lateral_phase')==decision.get('manual_turn_phase')
-           and p['direction']==decision.get('manual_turn_direction')
+           and owner_pair_ok
            and x.get('source_frame')==p['frame_id']
            and (x.get('state'), p['phase']) in (('ENTRY','APPROACH'),('TURN','TURN'),('EXIT','EXIT'))
            and p.get('lateral_phase')==('EXIT' if x.get('state')=='EXIT' else 'TURN')
@@ -433,11 +455,10 @@ class UnifiedTurnExecutor:
            and x.get('cue') is True
            and type(x.get('source_frame')) is int and abs(model.frameId-x['source_frame'])<=2
            and decision.get('final_desire')==('turnLeft' if ident[1]==1 else 'turnRight')
-           and manual_turn_intent(cs,decision,model,now)
+           and intent_ok
            and lat_active and healthy and finite(curvature) and finite(cs.vEgo)
            and .3<cs.vEgo<=MAX_ENTRY_SPEED
-           and bool(cs.leftBlinker)!=bool(cs.rightBlinker)
-           and (ident[1]==1)==bool(cs.leftBlinker)
+           and signal_ok
            and not cs.steeringPressed and not getattr(cs,'steeringDisengage',False)
            and not getattr(cs,'steerFaultTemporary',False) and not getattr(cs,'steerFaultPermanent',False))
     if cs.steeringPressed or getattr(cs,'steeringDisengage',False):

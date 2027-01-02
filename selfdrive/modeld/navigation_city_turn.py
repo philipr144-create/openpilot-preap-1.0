@@ -2,7 +2,7 @@
 import hashlib
 import math
 import uuid
-from openpilot.selfdrive.controls.lib.navigation_turn_commit import CityTurnIntent
+from openpilot.selfdrive.controls.lib.unified_city_turn import UnifiedCityTurnIntent
 from openpilot.selfdrive.controls.lib.turn_context import (
   navigation_source_valid, NAV_SIGNAL_DARK_MAX_S, NAV_SIGNAL_ACK_MAX_S,
 )
@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.lib.turn_context import (
 class NavigationCityTurn:
   def __init__(self):
     self.controller=uuid.uuid4().hex
-    self.intent=CityTurnIntent()
+    self.intent=UnifiedCityTurnIntent()
     self.key=None
     self.direction=0
     self.kind=None
@@ -21,6 +21,7 @@ class NavigationCityTurn:
     self.handoff_started=None
     self.signal_lamp_mono=None
     self._invalid_since=None
+    self._guidance_window_max=0.
 
   def handoff_active(self, now):
     return (self.intent.phase=='COMPLETE' and self.request is not None
@@ -31,13 +32,18 @@ class NavigationCityTurn:
             or self.intent.phase=='ARMED' and self.intent.queue_waiting
             and isinstance(self.request,dict) and self.request.get('signal_verified') is True)
 
-  def withdraw(self, reason='NAVIGATION_WITHDRAWN'):
-    if self.key and (self.accepted() or self.request is not None):self.completed.add(self.key)
+  def withdraw(self, reason='NAVIGATION_WITHDRAWN', *, complete=True):
+    # Never permanently blacklist an unaccepted maneuver because of a transient
+    # distance flicker or snapshot gap; genuine driver takeovers and completed
+    # or started maneuvers still record self.key in self.completed.
+    if complete and self.key and (self.accepted() or self.intent.physical_turn_started):
+      self.completed.add(self.key)
     self.intent.cancel(reason)
     self.request=None
     self.last_result=None
     self.handoff_started=None
     self.signal_lamp_mono=None
+    self._guidance_window_max=0.
 
   def step(self, state, distance, cs, cc, *, now, enabled, model, model_valid,
            physical_direction=0, signal_status=None, actual_curvature=None):
@@ -97,10 +103,14 @@ class NavigationCityTurn:
     if key!=self.key:
       self.intent.reset();self.key=key;self.direction=direction;self.kind=state['maneuver']['type'];self.handoff_started=None
       self.signal_lamp_mono=None
+      self._guidance_window_max=0.
     if len(self.completed)>128:self.completed={self.key} if self.key in self.completed else set()
     accepted=self.accepted()
-    if not keep and not accepted and not (-8.<=distance<=80.):
-      self.withdraw('OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
+    # Entry hysteresis (enter <= 80 m, exit > 92 m) prevents GPS jitter at the
+    # boundary from flapping synthetic blinker requests off and on.
+    exit_dist = 92. if (self.request is not None and self.request.get('maneuver_id') == key[1]) else 80.
+    if not keep and not accepted and not (-8.<=distance<=exit_dist):
+      self.withdraw('OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO', complete=False)
       return self._result('none',0,'OUTSIDE_APPROACH_OR_UNACCEPTED_ZERO')
     conflicting_lamp=(bool(cs.leftBlinker) and bool(cs.rightBlinker)
                       or direction==1 and bool(cs.rightBlinker)
@@ -152,7 +162,10 @@ class NavigationCityTurn:
     stationary=0<=cs.vEgo<=.3 and not self.intent.physical_turn_started
     authorized=bool(verified and model_valid and cc.latActive)
     waiting=bool(verified and model_valid and stationary and not cc.latActive)
-    guidance_window=min(45.,max(15.,max(0.,cs.vEgo)*3.5))
+    raw_window=min(55.,max(40.,max(0.,cs.vEgo)*3.5))
+    if raw_window>self._guidance_window_max:
+      self._guidance_window_max=raw_window
+    guidance_window=self._guidance_window_max
     # Announcement can lead acquisition; geometry gathering above 25 mph is
     # allowed, but new conditioning still requires the existing guidance window.
     enter_window=accepted or keep or distance<=guidance_window
