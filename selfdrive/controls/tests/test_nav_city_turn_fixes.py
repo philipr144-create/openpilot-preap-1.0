@@ -16,7 +16,7 @@ from opendbc.car.tesla.preap.tap_lane_change import (
 )
 from openpilot.selfdrive.controls.lib.city_turn_plan import CityTurnPlan
 from openpilot.selfdrive.controls.lib.navigation_turn_commit import NavigationTurnCommit
-from openpilot.selfdrive.controls.lib.unified_city_turn import UnifiedCityTurnIntent
+from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnIntent
 from openpilot.selfdrive.modeld.navigation_city_turn import NavigationCityTurn
 
 
@@ -171,7 +171,7 @@ class TestNavCityTurnFixes(unittest.TestCase):
 
   def test_monotone_guidance_window_and_unified_nav_executor_through_flash_gaps(self):
     nav = NavigationCityTurn()
-    self.assertIsInstance(nav.intent, UnifiedCityTurnIntent)
+    self.assertIsInstance(nav.intent, ScarabCityTurnIntent)
     plan = CityTurnPlan()
     wrapper = NavigationTurnCommit()
     wrapper.city_enabled = True
@@ -193,7 +193,7 @@ class TestNavCityTurnFixes(unittest.TestCase):
       t = 200.0 + i * 0.05
       cs.vEgo = max(2.2, 11.0 - i * 0.35)  # 25 mph -> 5 mph
       cs.leftBlinker = (i % 24) < 14
-      m = _curve(10 + i, raw=0.001)
+      m = _curve(10 + i, raw=0.014)
       o = nav.step(_state(t, 30.0), 30.0, cs, cc, now=t, enabled=True,
                    model=m, model_valid=True, signal_status=_ack(t, nav), actual_curvature=0.0)
       self.assertGreaterEqual(nav._guidance_window_max, 40.0)

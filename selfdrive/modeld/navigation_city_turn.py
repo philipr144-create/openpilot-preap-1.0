@@ -2,7 +2,7 @@
 import hashlib
 import math
 import uuid
-from openpilot.selfdrive.controls.lib.unified_city_turn import UnifiedCityTurnIntent
+from openpilot.selfdrive.controls.lib.scarab_city_turn import ScarabCityTurnIntent
 from openpilot.selfdrive.controls.lib.turn_context import (
   navigation_source_valid, NAV_SIGNAL_DARK_MAX_S, NAV_SIGNAL_ACK_MAX_S,
 )
@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.lib.turn_context import (
 class NavigationCityTurn:
   def __init__(self):
     self.controller=uuid.uuid4().hex
-    self.intent=UnifiedCityTurnIntent()
+    self.intent=ScarabCityTurnIntent()
     self.key=None
     self.direction=0
     self.kind=None
